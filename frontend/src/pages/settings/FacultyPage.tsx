@@ -2,9 +2,9 @@ import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Edit2, GraduationCap, Plus, Trash2, UserCheck } from 'lucide-react';
 import toast from 'react-hot-toast';
-import axios from 'axios';
 import { getFaculty, createFaculty, updateFaculty, deleteFaculty } from '../../api';
 import type { FacultyMember, FacultyCreate, FacultyRole } from '../../types';
+import { errorMessage } from '../../lib/errors';
 import { ConfirmModal } from '../../components/ConfirmModal';
 
 const ROLE_LABELS: Record<FacultyRole, string> = {
@@ -46,7 +46,7 @@ function FacultyForm({ initial, onSave, onCancel }: {
     e.preventDefault();
     if (!name.trim()) return;
     setLoading(true);
-    try { await onSave({ name: name.trim(), email: email.trim() || undefined, role }); }
+    try { await onSave({ name: name.trim(), email: email.trim() || null, role }); }
     finally { setLoading(false); }
   }
 
@@ -55,7 +55,7 @@ function FacultyForm({ initial, onSave, onCancel }: {
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div>
           <label className="label">Full Name</label>
-          <input autoFocus className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="Dr. Ranjeet Kumar Rout" />
+          <input autoFocus className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="Dr. Ranjeet Kumar Rout" maxLength={200} />
         </div>
         <div>
           <label className="label">Email (optional)</label>
@@ -113,7 +113,7 @@ export function FacultyPage() {
       toast.success('Faculty added');
       setShowForm(false);
     } catch (err: unknown) {
-      toast.error(axios.isAxiosError(err) ? (err.response?.data?.detail || 'Failed to create faculty') : 'Failed');
+      toast.error(errorMessage(err, 'Failed to create faculty'));
     }
   }
 
@@ -121,10 +121,11 @@ export function FacultyPage() {
     try {
       await updateFaculty(f.id, data);
       qc.invalidateQueries({ queryKey: ['faculty'] });
+      qc.invalidateQueries({ queryKey: ['timetable-entries'] });
       toast.success('Updated');
       setEditing(null);
     } catch (err: unknown) {
-      toast.error(axios.isAxiosError(err) ? (err.response?.data?.detail || 'Failed to update faculty') : 'Failed');
+      toast.error(errorMessage(err, 'Failed to update faculty'));
     }
   }
 
@@ -134,7 +135,7 @@ export function FacultyPage() {
       qc.invalidateQueries({ queryKey: ['faculty'] });
       toast.success('Removed');
     } catch (err: unknown) {
-      toast.error(axios.isAxiosError(err) ? (err.response?.data?.detail || 'Failed to delete faculty') : 'Failed');
+      toast.error(errorMessage(err, 'Failed to delete faculty'));
     } finally {
       setDeleting(null);
     }
@@ -186,7 +187,7 @@ export function FacultyPage() {
       {deleting && (
         <ConfirmModal
           title="Remove Faculty"
-          message={`Remove "${deleting.name}" from the faculty list?`}
+          message={`Remove "${deleting.name}"? This only works when they have no scheduled classes.`}
           confirmText="Remove"
           onConfirm={() => confirmDelete(deleting)}
           onCancel={() => setDeleting(null)}

@@ -8,6 +8,7 @@ import { BatchesPage } from './pages/settings/BatchesPage';
 import { FacultyPage } from './pages/settings/FacultyPage';
 import { TimeSlotsPage } from './pages/settings/TimeSlotsPage';
 import { DaysPage } from './pages/settings/DaysPage';
+import { PasswordPage } from './pages/settings/PasswordPage';
 import { RoomsPage } from './pages/settings/RoomsPage';
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
@@ -28,6 +29,7 @@ function SettingsLayout() {
           <Route path="time-slots" element={<TimeSlotsPage />} />
           <Route path="days" element={<DaysPage />} />
           <Route path="rooms" element={<RoomsPage />} />
+          <Route path="password" element={<PasswordPage />} />
         </Routes>
       </div>
     </div>

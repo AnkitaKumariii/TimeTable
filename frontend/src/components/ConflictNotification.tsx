@@ -29,7 +29,7 @@ export function HardConflictAlert({ message, conflicting, onClose }: HardConflic
             </div>
           )}
           <p className="mt-2 text-xs text-slate-500">
-            Change the faculty member or pick a different time slot to proceed.
+            Adjust the class and save again.
           </p>
         </div>
         <button onClick={onClose} className="text-red-500 hover:text-red-600 hover:bg-red-50 flex-shrink-0">
@@ -45,6 +45,7 @@ interface SoftWarningProps {
   conflicting?: ConflictingEntry | null;
   onAddAnyway: () => void;
   onChooseDifferent: () => void;
+  chooseLabel?: string;
   loading?: boolean;
 }
 
@@ -53,6 +54,7 @@ export function SoftWarningAlert({
   conflicting,
   onAddAnyway,
   onChooseDifferent,
+  chooseLabel = 'Choose Different Slot',
   loading,
 }: SoftWarningProps) {
   return (
@@ -87,7 +89,7 @@ export function SoftWarningAlert({
               onClick={onChooseDifferent}
               className="btn btn-sm btn-secondary"
             >
-              Choose Different Slot
+              {chooseLabel}
             </button>
           </div>
         </div>

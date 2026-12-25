@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { BookOpen, ChevronDown, ChevronRight, Edit2, Plus, Trash2 } from 'lucide-react';
 import toast from 'react-hot-toast';
-import axios from 'axios';
 import {
   getBatches, createBatch, updateBatch, deleteBatch,
   getSubjects, createSubject, updateSubject, deleteSubject,
@@ -11,6 +10,7 @@ import {
 import type { Batch, BatchCreate, Subject, SubjectCreate, SubjectType, BatchGroup } from '../../types';
 import { PRESET_COLORS } from '../../lib/utils';
 import { getGroupColorTheme } from '../../lib/groupStyles';
+import { errorMessage } from '../../lib/errors';
 import { ConfirmModal } from '../../components/ConfirmModal';
 
 function ColorPicker({ value, onChange }: { value: string; onChange: (c: string) => void }) {
@@ -67,6 +67,7 @@ function BatchForm({ initial, onSave, onCancel }: { initial?: Batch; onSave: (da
           value={name}
           onChange={(e) => setName(e.target.value)}
           placeholder="Batch name (e.g. M.TECH-AI-1)"
+          maxLength={100}
         />
       </div>
       <div>
@@ -83,17 +84,6 @@ function BatchForm({ initial, onSave, onCancel }: { initial?: Batch; onSave: (da
       </div>
     </form>
   );
-}
-
-function formatApiError(err: unknown, fallback: string): string {
-  if (axios.isAxiosError(err)) {
-    const detail = err.response?.data?.detail;
-    if (typeof detail === 'string') return detail;
-    if (Array.isArray(detail)) {
-      return detail.map((d: any) => d.msg || JSON.stringify(d)).join(', ');
-    }
-  }
-  return fallback;
 }
 
 // ── Subject Components ────────────────────────────────────────────────────────
@@ -128,7 +118,7 @@ function SubjectForm({ batchId, initial, onSave, onCancel }: {
       <div className="grid grid-cols-2 gap-3">
         <div className="col-span-2 sm:col-span-1">
           <label className="label">Subject Name</label>
-          <input autoFocus className="input text-sm" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Machine Learning" />
+          <input autoFocus className="input text-sm" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Machine Learning" maxLength={200} />
         </div>
         <div>
           <label className="label">Short Code</label>
@@ -176,7 +166,7 @@ function BatchSubjectsPanel({ batchId }: { batchId: number }) {
       toast.success('Subject created');
       setShowForm(false);
     } catch (err: unknown) {
-      toast.error(formatApiError(err, 'Failed to create subject'));
+      toast.error(errorMessage(err, 'Failed to create subject'));
     }
   }
 
@@ -185,10 +175,11 @@ function BatchSubjectsPanel({ batchId }: { batchId: number }) {
       const { batch_id: _batchId, ...updatePayload } = data;
       await updateSubject(subject.id, updatePayload);
       qc.invalidateQueries({ queryKey: ['subjects'] });
+      qc.invalidateQueries({ queryKey: ['timetable-entries'] });
       toast.success('Subject updated');
       setEditing(null);
     } catch (err: unknown) {
-      toast.error(formatApiError(err, 'Failed to update subject'));
+      toast.error(errorMessage(err, 'Failed to update subject'));
     }
   }
 
@@ -196,9 +187,10 @@ function BatchSubjectsPanel({ batchId }: { batchId: number }) {
     try {
       await deleteSubject(subject.id);
       qc.invalidateQueries({ queryKey: ['subjects'] });
+      qc.invalidateQueries({ queryKey: ['timetable-entries'] });
       toast.success('Deleted');
     } catch (err: unknown) {
-      toast.error(formatApiError(err, 'Failed to delete subject'));
+      toast.error(errorMessage(err, 'Failed to delete subject'));
     } finally {
       setDeletingSubject(null);
     }
@@ -288,11 +280,7 @@ function BatchGroupsPanel({ batchId }: { batchId: number }) {
       setEditing(null);
       setName('');
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.detail || 'Failed to save group');
-      } else {
-        toast.error('Failed to save group');
-      }
+      toast.error(errorMessage(err, 'Failed to save group'));
     }
   }
 
@@ -303,11 +291,7 @@ function BatchGroupsPanel({ batchId }: { batchId: number }) {
       qc.invalidateQueries({ queryKey: ['timetable-entries'] });
       toast.success('Deleted');
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(String(err.response?.data?.detail));
-      } else {
-        toast.error('Failed to delete');
-      }
+      toast.error(errorMessage(err, 'Failed to delete'));
     } finally {
       setDeletingGroup(null);
     }
@@ -324,7 +308,7 @@ function BatchGroupsPanel({ batchId }: { batchId: number }) {
 
       {showForm && (
         <form onSubmit={handleSave} className="mb-3 flex gap-2">
-          <input autoFocus className="input text-sm flex-1" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Group 1" />
+          <input autoFocus className="input text-sm flex-1" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Group 1" maxLength={100} />
           <button type="submit" disabled={!name.trim()} className="btn btn-sm btn-primary">{editing ? 'Update' : 'Add'}</button>
           <button type="button" onClick={() => setShowForm(false)} className="btn btn-sm btn-secondary">Cancel</button>
         </form>
@@ -349,10 +333,10 @@ function BatchGroupsPanel({ batchId }: { batchId: number }) {
           {groups.map((g) => {
             const theme = getGroupColorTheme(g.name);
             return (
-              <div key={g.id} className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-sm group border shadow-xs ${theme.badge}`}>
+              <div key={g.id} className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-sm group border shadow-sm ${theme.badge}`}>
                 <span className={`w-2 h-2 rounded-full ${theme.dot}`} />
                 <span className="font-semibold">{g.name}</span>
-                <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity ml-1">
+                <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity ml-1">
                   <button type="button" aria-label={`Edit group ${g.name}`} onClick={() => { setEditing(g); setName(g.name); setShowForm(true); }} className="text-slate-400 hover:text-brand-600 p-0.5">
                     <Edit2 size={12} />
                   </button>
@@ -388,7 +372,7 @@ export function BatchesPage() {
       toast.success('Batch created');
       setShowForm(false);
     } catch (err: unknown) {
-      toast.error(axios.isAxiosError(err) ? (err.response?.data?.detail || 'Failed to create batch') : 'Failed to create');
+      toast.error(errorMessage(err, 'Failed to create batch'));
     }
   }
 
@@ -396,10 +380,11 @@ export function BatchesPage() {
     try {
       await updateBatch(batch.id, data);
       qc.invalidateQueries({ queryKey: ['batches'] });
+      qc.invalidateQueries({ queryKey: ['timetable-entries'] });
       toast.success('Batch updated');
       setEditing(null);
     } catch (err: unknown) {
-      toast.error(axios.isAxiosError(err) ? (err.response?.data?.detail || 'Failed to update batch') : 'Failed to update');
+      toast.error(errorMessage(err, 'Failed to update batch'));
     }
   }
 
@@ -411,7 +396,7 @@ export function BatchesPage() {
       qc.invalidateQueries({ queryKey: ['timetable-entries'] });
       toast.success('Batch deleted');
     } catch (err: unknown) {
-      toast.error(axios.isAxiosError(err) ? (err.response?.data?.detail || 'Failed to delete batch') : 'Failed to delete');
+      toast.error(errorMessage(err, 'Failed to delete batch'));
     } finally {
       setDeletingBatch(null);
     }

@@ -2,10 +2,10 @@ import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Edit2, GripVertical, Plus, Trash2, Coffee } from 'lucide-react';
 import toast from 'react-hot-toast';
-import axios from 'axios';
 import { getTimeSlots, createTimeSlot, updateTimeSlot, deleteTimeSlot } from '../../api';
 import type { TimeSlot, TimeSlotCreate } from '../../types';
 import { fmtSlotRange } from '../../lib/utils';
+import { errorMessage } from '../../lib/errors';
 import { ConfirmModal } from '../../components/ConfirmModal';
 
 function TimeSlotForm({ initial, maxOrder, onSave, onCancel }: {
@@ -21,6 +21,10 @@ function TimeSlotForm({ initial, maxOrder, onSave, onCancel }: {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!label.trim() || !start || !end) return;
+    if (end <= start) {
+      toast.error('End time must be after start time.');
+      return;
+    }
     setLoading(true);
     try {
       await onSave({ label: label.trim(), start_time: start, end_time: end, sort_order: order, is_break: isBreak });
@@ -32,7 +36,7 @@ function TimeSlotForm({ initial, maxOrder, onSave, onCancel }: {
       <div className="grid grid-cols-2 gap-3">
         <div className="col-span-2">
           <label className="label">Label</label>
-          <input autoFocus className="input" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. Period 1" />
+          <input autoFocus className="input" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. Period 1" maxLength={100} />
         </div>
         <div>
           <label className="label">Start Time</label>
@@ -84,7 +88,7 @@ export function TimeSlotsPage() {
       toast.success('Time slot added');
       setShowForm(false);
     } catch (err: unknown) {
-      toast.error(axios.isAxiosError(err) ? String(err.response?.data?.detail) : 'Failed');
+      toast.error(errorMessage(err, 'Something went wrong'));
     }
   }
 
@@ -92,10 +96,11 @@ export function TimeSlotsPage() {
     try {
       await updateTimeSlot(slot.id, data);
       qc.invalidateQueries({ queryKey: ['time-slots'] });
+      qc.invalidateQueries({ queryKey: ['timetable-entries'] });
       toast.success('Updated');
       setEditing(null);
     } catch (err: unknown) {
-      toast.error(axios.isAxiosError(err) ? String(err.response?.data?.detail) : 'Failed');
+      toast.error(errorMessage(err, 'Something went wrong'));
     }
   }
 
@@ -105,7 +110,7 @@ export function TimeSlotsPage() {
       qc.invalidateQueries({ queryKey: ['time-slots'] });
       toast.success('Deleted');
     } catch (err: unknown) {
-      toast.error(axios.isAxiosError(err) ? String(err.response?.data?.detail) : 'Failed');
+      toast.error(errorMessage(err, 'Something went wrong'));
     } finally {
       setDeleting(null);
     }
@@ -131,7 +136,7 @@ export function TimeSlotsPage() {
       {deleting && (
         <ConfirmModal
           title="Delete Time Slot"
-          message={`Are you sure you want to delete "${deleting.label}"?`}
+          message={`Delete "${deleting.label}"? This only works when no classes are scheduled in it.`}
           confirmText="Delete"
           onConfirm={() => confirmDelete(deleting)}
           onCancel={() => setDeleting(null)}

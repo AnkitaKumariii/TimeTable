@@ -1,17 +1,20 @@
 import { useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import {
   CalendarDays, ChevronLeft, ChevronRight,
-  Clock, GraduationCap, LogOut, Settings, Users, MapPin
+  Clock, GraduationCap, LogOut, Settings, Users, MapPin, KeyRound
 } from 'lucide-react';
 import logoImg from '../assets/logo.png';
 
 export function Layout() {
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const [collapsed, setCollapsed] = useState(false);
 
   function logout() {
     localStorage.removeItem('nitatime_token');
+    qc.clear();
     navigate('/login', { replace: true });
   }
 
@@ -29,7 +32,7 @@ export function Layout() {
           <img
             src={logoImg}
             alt="NitaTime Logo"
-            className="w-8 h-8 rounded-lg object-contain flex-shrink-0 shadow-xs"
+            className="w-8 h-8 rounded-lg object-contain flex-shrink-0 shadow-sm"
           />
           {!collapsed && (
             <span className="font-bold text-slate-900 text-sm tracking-tight">NitaTime</span>
@@ -84,13 +87,19 @@ export function Layout() {
             <MapPin size={16} />
             {!collapsed && 'Rooms'}
           </NavLink>
+          <NavLink to="/settings/password" className={({ isActive }) =>
+            `nav-link ${isActive ? 'active' : ''} ${collapsed ? 'justify-center px-2' : ''}`
+          }>
+            <KeyRound size={16} />
+            {!collapsed && 'Password'}
+          </NavLink>
         </nav>
 
         {/* Footer */}
         <div className={`p-2 border-t border-slate-200 flex flex-col gap-1`}>
           <button
             onClick={() => setCollapsed(!collapsed)}
-            className={`nav-link justify-${collapsed ? 'center' : 'start'}`}
+            className={`nav-link ${collapsed ? 'justify-center px-2' : ''}`}
           >
             {collapsed ? <ChevronRight size={16} /> : <ChevronLeft size={16} />}
             {!collapsed && 'Collapse'}

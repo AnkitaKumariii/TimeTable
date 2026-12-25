@@ -36,7 +36,7 @@ def create_room(
     return room
 
 
-@router.put("/{room_id}", response_model=RoomOut)
+@router.patch("/{room_id}", response_model=RoomOut)
 def update_room(
     room_id: int,
     payload: RoomUpdate,

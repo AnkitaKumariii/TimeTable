@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { Eye, EyeOff, LogIn } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { login } from '../api';
+import { errorMessage } from '../lib/errors';
 import logoImg from '../assets/logo.png';
 
 export function LoginPage() {
@@ -20,14 +21,8 @@ export function LoginPage() {
       const token = await login(username.trim(), password);
       localStorage.setItem('nitatime_token', token.access_token);
       navigate('/timetable', { replace: true });
-    } catch (err: any) {
-      if (err?.response?.data?.detail) {
-        toast.error(err.response.data.detail);
-      } else if (err?.message) {
-        toast.error(err.message);
-      } else {
-        toast.error('Invalid username or password');
-      }
+    } catch (err: unknown) {
+      toast.error(errorMessage(err, 'Sign in failed'));
     } finally {
       setLoading(false);
     }
@@ -62,6 +57,7 @@ export function LoginPage() {
                 id="login-username"
                 className="input"
                 type="text"
+                maxLength={100}
                 autoComplete="username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
@@ -85,6 +81,7 @@ export function LoginPage() {
                 />
                 <button
                   type="button"
+                  aria-label={showPw ? 'Hide password' : 'Show password'}
                   onClick={() => setShowPw(!showPw)}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-600"
                 >

@@ -18,7 +18,8 @@ apiClient.interceptors.request.use((config) => {
 apiClient.interceptors.response.use(
   (res) => res,
   (err) => {
-    if (err.response?.status === 401) {
+    // A wrong password on the login form is also a 401: let the form show it.
+    if (err.response?.status === 401 && err.config?.url !== '/auth/login') {
       localStorage.removeItem('nitatime_token');
       window.location.href = '/login';
     }

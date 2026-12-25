@@ -1,14 +1,10 @@
-import type { RefObject } from 'react';
-import type { Batch, DayOfWeek, TimeSlot, TimetableEntry } from '../types';
+import type { DayOfWeek, TimeSlot, TimetableEntry } from '../types';
 import { fmtSlotRange } from '../lib/utils';
 
 interface DownloadOptions {
   entries: TimetableEntry[];
   slots: TimeSlot[];
   activeDays: DayOfWeek[];
-  batches: Batch[];
-  filterBatchId: number | null;
-  gridRef: RefObject<HTMLDivElement | null>;
   /** Label used in the filename, e.g. "All Batches" or "CSE-A" */
   label: string;
 }
@@ -97,6 +93,7 @@ function hexAlphaMix(hex: string, alpha: number): [number, number, number] {
 
 async function fetchFontBase64(url: string): Promise<string> {
   const res = await fetch(url);
+  if (!res.ok) throw new Error(`Font request failed: ${res.status}`);
   const blob = await res.blob();
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -119,14 +116,14 @@ async function buildPdf(
 
   try {
     const [reg, bold] = await Promise.all([
-      fetchFontBase64('https://raw.githubusercontent.com/googlefonts/noto-fonts/main/hinted/ttf/NotoSans/NotoSans-Regular.ttf'),
-      fetchFontBase64('https://raw.githubusercontent.com/googlefonts/noto-fonts/main/hinted/ttf/NotoSans/NotoSans-Bold.ttf')
+      fetchFontBase64('/fonts/NotoSans-Regular.ttf'),
+      fetchFontBase64('/fonts/NotoSans-Bold.ttf')
     ]);
-    pdf.addFileToVFS('Roboto-Regular.ttf', reg);
-    pdf.addFont('Roboto-Regular.ttf', 'Roboto', 'normal');
-    pdf.addFileToVFS('Roboto-Bold.ttf', bold);
-    pdf.addFont('Roboto-Bold.ttf', 'Roboto', 'bold');
-    fontName = 'Roboto';
+    pdf.addFileToVFS('NotoSans-Regular.ttf', reg);
+    pdf.addFont('NotoSans-Regular.ttf', 'NotoSans', 'normal');
+    pdf.addFileToVFS('NotoSans-Bold.ttf', bold);
+    pdf.addFont('NotoSans-Bold.ttf', 'NotoSans', 'bold');
+    fontName = 'NotoSans';
   } catch (err) {
     console.warn('Failed to load Unicode fonts, falling back to built-in fonts', err);
   }
@@ -154,7 +151,6 @@ async function buildPdf(
     if (!lookup.has(key)) lookup.set(key, []);
     lookup.get(key)!.push(e);
   }
-  console.debug('[PDF] entries:', entries.length, 'slots:', slots.length, 'days:', activeDays, 'lookup keys:', [...lookup.keys()]);
 
   // ── Layout constants (mm) ────────────────────────────────────────────────
   const MARGIN = 10;
@@ -219,7 +215,9 @@ async function buildPdf(
   }
 
   // ── Pre-compute row heights and paginate oversized rows ─────────────────
-  const oneEntryH = ENTRY_PAD * 2 + 5 * ENTRY_LINE_H; // 24
+  // Code, name, batch and room take a line each, plus one line per teacher
+  const facultyLines = Math.max(1, ...entries.map((e) => e.faculties.length));
+  const oneEntryH = ENTRY_PAD * 2 + (4 + facultyLines) * ENTRY_LINE_H;
   const cardTotalH = oneEntryH + ENTRY_GAP;
 
   const PAGE_H = pdf.internal.pageSize.getHeight();
@@ -384,7 +382,6 @@ async function buildPdf(
       let entryY = curY + CELL_PAD;
 
       for (const entry of cellEntries) {
-        const oneEntryH = ENTRY_PAD * 2 + 5 * ENTRY_LINE_H;
         const [bgR, bgG, bgB] = hexAlphaMix(entry.subject.color, 0.15);
         const [borderR, borderG, borderB] = hexAlphaMix(entry.subject.color, 0.5);
         const [textR, textG, textB] = hexToRgb(entry.subject.color);
@@ -416,26 +413,24 @@ async function buildPdf(
         const batchLabel = entry.batch.name + (entry.group ? ` (${entry.group.name})` : '');
         pdf.setFillColor(batchBgR, batchBgG, batchBgB);
         pdf.setDrawColor(batchBgR, batchBgG, batchBgB);
-        const batchText = fitSingleLine(batchLabel, w - 7);
-        pdf.roundedRect(tx, lineY(2) - 2.5, Math.min(pdf.getTextWidth(batchText) + 2, w - 5), 3.5, 0.8, 0.8, 'F');
         pdf.setFont(fontName, 'bold');
         pdf.setFontSize(5);
+        const batchText = fitSingleLine(batchLabel, w - 7);
+        pdf.roundedRect(tx, lineY(2) - 2.5, Math.min(pdf.getTextWidth(batchText) + 2, w - 5), 3.5, 0.8, 0.8, 'F');
         pdf.setTextColor(batchTR, batchTG, batchTB);
         pdf.text(batchText, tx + 1, lineY(2));
 
         // Faculty
-        const facultyLabel = entry.faculties
-          .map(f => `${f.role === 'teaching_assistant' ? 'TA' : 'Prof.'} ${f.name}`)
-          .join(', ');
-        
         pdf.setFont(fontName, 'normal');
         pdf.setFontSize(5.5);
         pdf.setTextColor(71, 85, 105);
-        textLine(facultyLabel, tx, lineY(3), w - 4);
+        entry.faculties.forEach((f, n) => {
+          textLine(`${f.role === 'teaching_assistant' ? 'TA' : 'Prof.'} ${f.name}`, tx, lineY(3 + n), w - 4);
+        });
 
         // Room
         pdf.setTextColor(100, 116, 139);
-        textLine(entry.room?.name ?? 'Unassigned', tx, lineY(4), w - 4);
+        textLine(entry.room.name, tx, lineY(3 + Math.max(1, entry.faculties.length)), w - 4);
 
         entryY += oneEntryH + ENTRY_GAP;
       }
@@ -452,11 +447,9 @@ async function buildPdf(
   // Draw final borders for the last page
   drawPageBorders(pageStartY, curY);
 
-  console.debug('[PDF] done drawing. PAGE_W=%s regularColW=%s curY=%s', PAGE_W, regularColW, curY);
 
   // jsPDF v4: output('blob') returns a Blob
   const blob = pdf.output('blob') as unknown as Blob;
-  console.debug('[PDF] blob size=%s', (blob as Blob).size);
   return blob;
 }
 
@@ -468,7 +461,8 @@ export function useTimetableDownload(opts: DownloadOptions) {
 
   async function downloadCsv() {
     const csv = buildCsv(entries, slots, activeDays);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    // The byte-order mark makes Excel read the file as UTF-8
+    const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8;' });
     triggerDownload(blob, `timetable_${slug}.csv`);
   }
 

@@ -20,6 +20,9 @@ export const login = (username: string, password: string) =>
 export const getMe = () =>
   apiClient.get<User>('/auth/me').then((r) => r.data);
 
+export const changePassword = (current_password: string, new_password: string) =>
+  apiClient.post<Token>('/auth/change-password', { current_password, new_password }).then((r) => r.data);
+
 // ── Batches ───────────────────────────────────────────────────────────────────
 export const getBatches = () =>
   apiClient.get<Batch[]>('/batches').then((r) => r.data);
@@ -93,7 +96,7 @@ export const createRoom = (data: RoomCreate) =>
   apiClient.post<Room>('/rooms', data).then((r) => r.data);
 
 export const updateRoom = (id: number, data: RoomUpdate) =>
-  apiClient.put<Room>(`/rooms/${id}`, data).then((r) => r.data);
+  apiClient.patch<Room>(`/rooms/${id}`, data).then((r) => r.data);
 
 export const deleteRoom = (id: number) =>
   apiClient.delete(`/rooms/${id}`);
@@ -102,19 +105,9 @@ export const deleteRoom = (id: number) =>
 export const getEntries = (params?: { batch_id?: number; day?: DayOfWeek }) =>
   apiClient.get<TimetableEntry[]>('/timetable/entries', { params }).then((r) => r.data);
 
-export const createEntry = (data: EntryCreate, force = false) =>
-  apiClient
-    .post<EntryCreateResponse>(`/timetable/entries?force=${force}`, data)
-    .then((r) => r.data);
-
 export const createEntriesBulk = (data: EntryCreate[], force = false) =>
   apiClient
     .post<EntryCreateResponse[] | EntryCreateResponse>(`/timetable/entries/bulk?force=${force}`, data)
-    .then((r) => r.data);
-
-export const updateEntry = (id: number, data: EntryUpdate, force = false) =>
-  apiClient
-    .put<EntryCreateResponse>(`/timetable/entries/${id}?force=${force}`, data)
     .then((r) => r.data);
 
 export const updateEntriesBulk = (data: (EntryUpdate & { id: number })[], force = false) =>
@@ -122,7 +115,7 @@ export const updateEntriesBulk = (data: (EntryUpdate & { id: number })[], force 
     .put<EntryCreateResponse[] | EntryCreateResponse>(`/timetable/entries/bulk?force=${force}`, data)
     .then((r) => r.data);
 
-export const deleteEntry = (id: number, deleteConsecutive = true) =>
+export const deleteEntry = (id: number, deleteConsecutive: boolean) =>
   apiClient.delete(`/timetable/entries/${id}`, {
     params: { delete_consecutive: deleteConsecutive },
   });

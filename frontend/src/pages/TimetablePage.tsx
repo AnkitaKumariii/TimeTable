@@ -1,9 +1,11 @@
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import toast from 'react-hot-toast';
 import { CalendarDays, ChevronDown, Download, FileText, RefreshCw, Sheet } from 'lucide-react';
 import { getActiveDays, getBatches, getEntries, getTimeSlots } from '../api';
 import { TimetableGrid } from '../components/TimetableGrid';
 import { useTimetableDownload } from '../hooks/useTimetableDownload';
+import { errorMessage } from '../lib/errors';
 import type { Batch, DayOfWeek } from '../types';
 
 type FilterMode = 'all' | number;
@@ -13,34 +15,39 @@ export function TimetablePage() {
   const [showBatchMenu, setShowBatchMenu] = useState(false);
   const [showDownloadMenu, setShowDownloadMenu] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
-  const gridRef = useRef<HTMLDivElement>(null);
 
-  const { data: batches = [], isFetching: isBatchesFetching } = useQuery({ queryKey: ['batches'], queryFn: getBatches });
-  const { data: slots = [], isFetching: isSlotsFetching } = useQuery({ queryKey: ['time-slots'], queryFn: getTimeSlots });
-  const { data: activeDaysData, isFetching: isDaysFetching } = useQuery({ queryKey: ['active-days'], queryFn: getActiveDays });
+  const batchesQuery = useQuery({ queryKey: ['batches'], queryFn: getBatches });
+  const slotsQuery = useQuery({ queryKey: ['time-slots'], queryFn: getTimeSlots });
+  const daysQuery = useQuery({ queryKey: ['active-days'], queryFn: getActiveDays });
 
-  const activeDays: DayOfWeek[] = activeDaysData?.active_days ?? [
+  const activeDays: DayOfWeek[] = daysQuery.data?.active_days ?? [
     'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday',
   ];
 
-  const { data: entries = [], isFetching: isEntriesFetching, refetch } = useQuery({
+  const entriesQuery = useQuery({
     queryKey: ['timetable-entries', filterBatch],
     queryFn: () => getEntries(filterBatch !== 'all' ? { batch_id: filterBatch } : {}),
     refetchOnWindowFocus: true,
   });
 
-  const isFetching = isBatchesFetching || isSlotsFetching || isDaysFetching || isEntriesFetching;
+  const queries = [batchesQuery, slotsQuery, daysQuery, entriesQuery];
+  const isFetching = queries.some((q) => q.isFetching);
+  const isPending = queries.some((q) => q.isPending);
+  // Only a problem when there is nothing to show; a failed refresh keeps the old data.
+  const failed = queries.find((q) => q.isError && !q.data);
+  const refetch = () => queries.forEach((q) => q.refetch());
+
+  const batches = batchesQuery.data ?? [];
+  const slots = slotsQuery.data ?? [];
+  const entries = entriesQuery.data ?? [];
 
   const selectedBatch: Batch | undefined = batches.find((b) => b.id === filterBatch);
-  const downloadLabel = filterBatch === 'all' ? 'All_Batches' : (selectedBatch?.name ?? 'Timetable');
+  const downloadLabel = filterBatch === 'all' ? 'All Batches' : (selectedBatch?.name ?? 'Timetable');
 
   const { downloadCsv, downloadPdf } = useTimetableDownload({
     entries,
     slots,
     activeDays,
-    batches,
-    filterBatchId: filterBatch === 'all' ? null : filterBatch,
-    gridRef,
     label: downloadLabel,
   });
 
@@ -50,6 +57,8 @@ export function TimetablePage() {
     try {
       if (type === 'csv') await downloadCsv();
       else await downloadPdf();
+    } catch {
+      toast.error('The download failed. Please try again.');
     } finally {
       setIsExporting(false);
     }
@@ -102,7 +111,7 @@ export function TimetablePage() {
                   <li>
                     <button
                       onClick={() => handleDownload('csv')}
-                      disabled={isExporting || isFetching}
+                      disabled={isExporting || isFetching || !!failed}
                       className="w-full px-3 py-2 text-left text-sm flex items-center gap-2.5 text-slate-600 hover:bg-slate-100 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <Sheet size={14} className="text-green-600" />
@@ -112,7 +121,7 @@ export function TimetablePage() {
                   <li>
                     <button
                       onClick={() => handleDownload('pdf')}
-                      disabled={isExporting || isFetching}
+                      disabled={isExporting || isFetching || !!failed}
                       className="w-full px-3 py-2 text-left text-sm flex items-center gap-2.5 text-slate-600 hover:bg-slate-100 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <FileText size={14} className="text-red-500" />
@@ -180,7 +189,19 @@ export function TimetablePage() {
       </div>
 
       {/* Grid */}
-      {slots.length === 0 ? (
+      {failed ? (
+        <div className="card p-12 text-center" role="alert">
+          <p className="text-slate-700 font-medium">The timetable could not be loaded</p>
+          <p className="text-slate-500 text-sm mt-1 mb-4">{errorMessage(failed.error, 'Please try again.')}</p>
+          <button className="btn btn-primary" onClick={refetch} disabled={isFetching}>
+            {isFetching ? 'Trying…' : 'Try again'}
+          </button>
+        </div>
+      ) : isPending ? (
+        <div className="card p-12 text-center text-slate-500 text-sm">
+          Loading timetable… this can take up to a minute if the server was asleep.
+        </div>
+      ) : slots.length === 0 ? (
         <div className="card p-12 text-center">
           <CalendarDays size={40} className="text-slate-600 mx-auto mb-3" />
           <p className="text-slate-500 font-medium">No time slots configured</p>
@@ -190,7 +211,6 @@ export function TimetablePage() {
         </div>
       ) : (
         <TimetableGrid
-          ref={gridRef}
           entries={entries}
           slots={slots}
           activeDays={activeDays}

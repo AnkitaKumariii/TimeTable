@@ -1,14 +1,5 @@
 // ── Colour utilities ──────────────────────────────────────────────────────────
 
-/** Darken a hex colour by a percentage (0–1). */
-export function darken(hex: string, amount: number): string {
-  const n = parseInt(hex.replace('#', ''), 16);
-  const r = Math.max(0, (n >> 16) - Math.round(255 * amount));
-  const g = Math.max(0, ((n >> 8) & 0xff) - Math.round(255 * amount));
-  const b = Math.max(0, (n & 0xff) - Math.round(255 * amount));
-  return `#${((r << 16) | (g << 8) | b).toString(16).padStart(6, '0')}`;
-}
-
 /** Add alpha to a hex colour. */
 export function hexAlpha(hex: string, alpha: number): string {
   const n = parseInt(hex.replace('#', ''), 16);
@@ -16,16 +7,6 @@ export function hexAlpha(hex: string, alpha: number): string {
   const g = (n >> 8) & 0xff;
   const b = n & 0xff;
   return `rgba(${r},${g},${b},${alpha})`;
-}
-
-/** Determine if a colour is light (for text contrast decisions). */
-export function isLightColor(hex: string): boolean {
-  const n = parseInt(hex.replace('#', ''), 16);
-  const r = n >> 16;
-  const g = (n >> 8) & 0xff;
-  const b = n & 0xff;
-  // Perceived luminance
-  return (0.299 * r + 0.587 * g + 0.114 * b) > 140;
 }
 
 // ── Time formatting ───────────────────────────────────────────────────────────
@@ -55,11 +36,6 @@ export const PRESET_COLORS = [
 export const ALL_DAYS = [
   'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday',
 ] as const;
-
-/** Axis label index for a day. */
-export function dayIndex(day: string): number {
-  return ALL_DAYS.indexOf(day as typeof ALL_DAYS[number]);
-}
 
 export function cn(...classes: (string | undefined | false | null)[]): string {
   return classes.filter(Boolean).join(' ');

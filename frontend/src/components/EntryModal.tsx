@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { X, Trash2, Save, Plus } from 'lucide-react';
 import toast from 'react-hot-toast';
@@ -7,16 +7,19 @@ import axios from 'axios';
 import {
   createBatch, createEntriesBulk, createFaculty, createSubject, createRoom,
   deleteEntry, getBatches, getFaculty, getSubjects, getRooms,
-  updateEntriesBulk, getEntries, getBatchGroups, getTimeSlots,
+  updateEntriesBulk, getActiveDays, getEntries, getBatchGroups, getTimeSlots,
 } from '../api';
 import type {
-  Batch, ConflictingEntry, DayOfWeek, FacultyMember, Room,
+  Batch, ConflictingEntry, DayOfWeek, FacultyMember, FacultyRole, Room,
   Subject, TimetableEntry,
 } from '../types';
 import { Combobox } from './Combobox';
 import { HardConflictAlert, SoftWarningAlert } from './ConflictNotification';
 import { ConfirmModal } from './ConfirmModal';
+import { errorMessage } from '../lib/errors';
 import { getGroupColorTheme } from '../lib/groupStyles';
+import { adjacentSlots, findSession, sortSlots } from '../lib/sessions';
+import { ALL_DAYS, fmtSlotRange } from '../lib/utils';
 
 // Inline quick-create mini-form
 interface QuickCreateProps {
@@ -24,11 +27,12 @@ interface QuickCreateProps {
   initialName?: string;
   batchId?: number;
   subjectType?: 'theory' | 'lab';
+  facultyRole?: FacultyRole;
   onCreated: (id: number) => void;
   onCancel: () => void;
 }
 
-export function QuickCreate({ type, initialName = '', batchId, subjectType, onCreated, onCancel }: QuickCreateProps) {
+function QuickCreate({ type, initialName = '', batchId, subjectType, facultyRole = 'professor', onCreated, onCancel }: QuickCreateProps) {
   const [name, setName] = useState(initialName);
   const [shortCode, setShortCode] = useState('');
   const [color, setColor] = useState('#6366f1');
@@ -46,8 +50,8 @@ export function QuickCreate({ type, initialName = '', batchId, subjectType, onCr
       } else if (type === 'subject') {
         if (!batchId) throw new Error("Batch required");
         const hpw = Number(hoursPerWeek);
-        if (hoursPerWeek.trim() === '' || !Number.isInteger(hpw) || hpw <= 0) {
-          toast.error('Hours per week must be a positive integer.');
+        if (hoursPerWeek.trim() === '' || !Number.isInteger(hpw) || hpw < 1 || hpw > 12) {
+          toast.error('Hours per week must be a whole number from 1 to 12.');
           return;
         }
         created = await createSubject({ batch_id: batchId, name, short_code: shortCode || name.slice(0, 6).toUpperCase(), color, hours_per_week: hpw, type: subjectType || 'theory' });
@@ -56,13 +60,12 @@ export function QuickCreate({ type, initialName = '', batchId, subjectType, onCr
         created = await createRoom({ name });
         qc.invalidateQueries({ queryKey: ['rooms'] });
       } else {
-        created = await createFaculty({ name });
+        created = await createFaculty({ name, role: facultyRole });
         qc.invalidateQueries({ queryKey: ['faculty'] });
       }
       onCreated(created.id);
     } catch (err: unknown) {
-      const msg = axios.isAxiosError(err) ? err.response?.data?.detail : 'Failed to create';
-      toast.error(String(msg));
+      toast.error(errorMessage(err, 'Failed to create'));
     } finally {
       setLoading(false);
     }
@@ -71,13 +74,14 @@ export function QuickCreate({ type, initialName = '', batchId, subjectType, onCr
   return (
     <div className="mt-1 p-3 rounded-lg bg-white border border-brand-500/40 animate-slide-up">
       <p className="text-xs font-semibold text-brand-600 mb-2">
-        Quick-create {type}
+        Quick-create {type === 'faculty' && facultyRole === 'teaching_assistant' ? 'teaching assistant' : type}
       </p>
       <div className="space-y-2">
         <input
           className="input text-xs h-8"
           value={name}
           onChange={(e) => setName(e.target.value)}
+          maxLength={type === 'subject' || type === 'faculty' ? 200 : 100}
           placeholder={`${type === 'faculty' ? 'Full name' : 'Name'}…`}
           autoFocus
         />
@@ -96,6 +100,7 @@ export function QuickCreate({ type, initialName = '', batchId, subjectType, onCr
                 id="qc-hpw"
                 type="number"
                 min="1"
+                max="12"
                 className="input text-xs h-8 w-16"
                 value={hoursPerWeek}
                 onChange={(e) => setHoursPerWeek(e.target.value)}
@@ -145,6 +150,11 @@ export function QuickCreate({ type, initialName = '', batchId, subjectType, onCr
   );
 }
 
+type QuickCreateState =
+  | { type: 'batch' | 'subject' | 'room'; initial: string }
+  /** `index` is the teacher box that the new person goes into */
+  | { type: 'faculty'; initial: string; role: FacultyRole; index: number };
+
 // ── Main modal ────────────────────────────────────────────────────────────────
 
 interface EntryModalProps {
@@ -167,6 +177,21 @@ type ConflictState =
   | { kind: 'hard'; message: string; conflicting?: ConflictingEntry | null }
   | { kind: 'warning'; message: string; conflicting?: ConflictingEntry | null };
 
+/**
+ * Lab entries show teachers in fixed boxes: 0–1 professors, 2–3 TAs, 4+ anyone.
+ * Put each teacher in a box that lists their role, so nobody is hidden on edit.
+ */
+function arrangeFaculty(faculties: FacultyMember[], isLab: boolean): (number | null)[] {
+  if (!isLab) return faculties.map((f) => f.id);
+  const professors = faculties.filter((f) => f.role === 'professor').map((f) => f.id);
+  const assistants = faculties.filter((f) => f.role === 'teaching_assistant').map((f) => f.id);
+  return [
+    professors[0] ?? null, professors[1] ?? null,
+    assistants[0] ?? null, assistants[1] ?? null,
+    ...professors.slice(2), ...assistants.slice(2),
+  ];
+}
+
 export function EntryModal({
   existingEntry,
   defaultDay,
@@ -178,13 +203,15 @@ export function EntryModal({
   onSaved,
 }: EntryModalProps) {
   const qc = useQueryClient();
+  const isEditing = !!existingEntry;
 
   const { data: batches = [] } = useQuery({ queryKey: ['batches'], queryFn: getBatches });
   const { data: subjects = [] } = useQuery({ queryKey: ['subjects'], queryFn: () => getSubjects() });
   const { data: faculty = [] } = useQuery({ queryKey: ['faculty'], queryFn: getFaculty });
   const { data: rooms = [] } = useQuery({ queryKey: ['rooms'], queryFn: getRooms });
-  const { data: entries = [] } = useQuery({ queryKey: ['timetable-entries'], queryFn: () => getEntries() });
-  const { data: slots = [] } = useQuery({ queryKey: ['time-slots'], queryFn: getTimeSlots });
+  const { data: entries = [], isSuccess: entriesLoaded } = useQuery({ queryKey: ['timetable-entries'], queryFn: () => getEntries() });
+  const { data: slots = [], isSuccess: slotsLoaded } = useQuery({ queryKey: ['time-slots'], queryFn: getTimeSlots });
+  const { data: activeDays } = useQuery({ queryKey: ['active-days'], queryFn: getActiveDays });
 
   const [batchId, setBatchId] = useState<number | null>(existingEntry?.batch_id ?? defaultBatchId ?? null);
   const [groupId, setGroupId] = useState<number | null>(existingEntry?.group_id ?? defaultGroupId ?? null);
@@ -197,262 +224,183 @@ export function EntryModal({
   });
 
   const selectedSubject = subjects.find(s => s.id === subjectId);
+  const isLab = selectedSubject?.type === 'lab';
   const [facultyIds, setFacultyIds] = useState<(number | null)[]>(
-    existingEntry?.faculties?.map(f => f.id) ?? []
+    () => arrangeFaculty(existingEntry?.faculties ?? [], existingEntry?.subject.type === 'lab')
   );
   // Count of extra slots beyond the fixed 2 Profs + 2 TAs
-  const [extraSlots, setExtraSlots] = useState(Math.max(0, (existingEntry?.faculties?.length ?? 0) - 4));
+  const [extraSlots, setExtraSlots] = useState(Math.max(0, facultyIds.length - 4));
   const [roomId, setRoomId] = useState<number | null>(existingEntry?.room_id ?? null);
-  const [day] = useState<DayOfWeek>(existingEntry?.day ?? defaultDay ?? 'Monday');
+  const [day, setDay] = useState<DayOfWeek>(existingEntry?.day ?? defaultDay ?? 'Monday');
   const [slotId, setSlotId] = useState<number | null>(existingEntry?.time_slot_id ?? defaultSlotId ?? null);
+  /** Length of a new lab; null = as long as possible */
+  const [chosenPeriods, setChosenPeriods] = useState<number | null>(null);
+  /** For a class spanning several periods: change all of it, or only the clicked period */
+  const [scope, setScope] = useState<'session' | 'single'>('session');
 
   const [conflict, setConflict] = useState<ConflictState>({ kind: 'none' });
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
-  const [quickCreate, setQuickCreate] = useState<{ type: 'batch' | 'subject' | 'faculty' | 'room'; initial: string } | null>(null);
+  const [quickCreate, setQuickCreate] = useState<QuickCreateState | null>(null);
   const [deletePending, setDeletePending] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const slotSelectRef = useRef<HTMLSelectElement>(null);
 
-  // Detect all contiguous slots belonging to this session
-  const consecutiveSessionEntries = useMemo(() => {
-    if (!existingEntry || !slots.length || !entries.length) return existingEntry ? [existingEntry] : [];
-    const sortedSlots = [...slots].sort((a, b) => a.sort_order - b.sort_order);
-    const currentIdx = sortedSlots.findIndex((s) => s.id === existingEntry.time_slot_id);
-    if (currentIdx === -1) return [existingEntry];
+  const sortedSlots = useMemo(() => sortSlots(slots), [slots]);
+  const session = useMemo(
+    () => (existingEntry ? findSession(existingEntry, entries, sortedSlots) : []),
+    [existingEntry, entries, sortedSlots],
+  );
+  const isMultiPeriod = session.length > 1;
+  const edited = useMemo(
+    () => (existingEntry && scope === 'single' ? [existingEntry] : session),
+    [existingEntry, scope, session],
+  );
+  const editedIds = useMemo(() => new Set(edited.map((e) => e.id)), [edited]);
+  // A whole multi-period session keeps its place; anything else can be moved
+  const canMove = edited.length <= 1;
 
-    const matchingEntries = entries.filter(
-      (e) =>
-        e.batch_id === existingEntry.batch_id &&
-        e.subject_id === existingEntry.subject_id &&
-        e.group_id === existingEntry.group_id &&
-        e.day === existingEntry.day,
-    );
-    const entryBySlot = new Map(matchingEntries.map((e) => [e.time_slot_id, e]));
-
-    const chain: TimetableEntry[] = [existingEntry];
-
-    // Walk backward
-    let i = currentIdx - 1;
-    let lastOrder = sortedSlots[currentIdx].sort_order;
-    while (i >= 0) {
-      const s = sortedSlots[i];
-      if (s.is_break || s.sort_order !== lastOrder - 1) break;
-      const prev = entryBySlot.get(s.id);
-      if (!prev) break;
-      chain.unshift(prev);
-      lastOrder = s.sort_order;
-      i--;
-    }
-
-    // Walk forward
-    i = currentIdx + 1;
-    lastOrder = sortedSlots[currentIdx].sort_order;
-    while (i < sortedSlots.length) {
-      const s = sortedSlots[i];
-      if (s.is_break || s.sort_order !== lastOrder + 1) break;
-      const next = entryBySlot.get(s.id);
-      if (!next) break;
-      chain.push(next);
-      lastOrder = s.sort_order;
-      i++;
-    }
-
-    return chain;
-  }, [existingEntry, slots, entries]);
-
-  const spanCount = consecutiveSessionEntries.length;
-  const sessionEntryIds = useMemo(
-    () => new Set(consecutiveSessionEntries.map((e) => e.id)),
-    [consecutiveSessionEntries]
+  // ── Weekly hours and group availability ─────────────────────────────────────
+  const otherEntries = entries.filter((e) => !editedIds.has(e.id));
+  const groupHoursLeft = (id: number) =>
+    (selectedSubject?.hours_per_week ?? 0) -
+    otherEntries.filter((e) => e.subject_id === subjectId && e.group_id === id).length;
+  const busyGroupIds = new Set(
+    otherEntries
+      .filter((e) => e.batch_id === batchId && e.day === day && e.time_slot_id === slotId)
+      .map((e) => e.group_id),
   );
 
-  // True when the currently selected group already has a lab entry for this subject
-  // (on any day), meaning saving would be blocked anyway. Used to grey out Save.
-  //
-  // Exception: when editing an entry that has NOT changed its subject or group, the
-  // sibling auto-fill slots (same subject_id + group_id, different time_slot_id) are
-  // legitimate — skip the conflict check in that case.
-  const editingUnchangedAssignment =
-    !!existingEntry &&
-    existingEntry.subject_id === subjectId &&
-    existingEntry.group_id === groupId;
+  const consecutiveAvailable = slotId == null ? 1 : 1 + adjacentSlots(sortedSlots, slotId, 1).length;
+  const maxPeriods = Math.max(1, Math.min(
+    consecutiveAvailable,
+    groupId != null ? groupHoursLeft(groupId) : (selectedSubject?.hours_per_week ?? 1),
+  ));
+  const periodCount = isLab ? Math.min(chosenPeriods ?? maxPeriods, maxPeriods) : 1;
 
-  const isGroupConflicted =
-    !editingUnchangedAssignment &&
-    selectedSubject?.type === 'lab' &&
-    groupId != null &&
-    entries.some(
-      (e) => e.subject_id === subjectId && e.group_id === groupId && !sessionEntryIds.has(e.id),
-    );
+  const groupIsFull =
+    isLab && groupId != null && groupHoursLeft(groupId) < (isEditing ? edited.length : 1);
 
+  const selectedFacultyIds = [...new Set(facultyIds.filter((id): id is number => id != null))];
   const isComplete =
+    entriesLoaded && slotsLoaded &&
     batchId != null &&
     subjectId != null &&
-    facultyIds.some(id => id != null) &&
+    selectedFacultyIds.length > 0 &&
     roomId != null &&
-    day != null &&
     slotId != null &&
     selectedSubject != null &&
-    (selectedSubject.type !== 'lab' || (groupId != null && !isGroupConflicted));
-  const isEditing = !!existingEntry;
+    (!isLab || (groupId != null && !groupIsFull));
 
   const lockedType = existingEntry?.subject?.type ?? defaultType;
-  const filteredSubjects = batchId 
-    ? subjects.filter((s) => s.batch_id === batchId && (!lockedType || s.type === lockedType)) 
+  const filteredSubjects = batchId
+    ? subjects.filter((s) => s.batch_id === batchId && (!lockedType || s.type === lockedType))
     : [];
+
+  useEffect(() => {
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape' && !e.defaultPrevented && !confirmDelete) onClose();
+    }
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [confirmDelete, onClose]);
+
+  function clearConflict() {
+    setConflict({ kind: 'none' });
+  }
 
   function handleBatchChange(newBatchId: string | number) {
     const id = newBatchId as number;
     if (id !== batchId) { setSubjectId(null); setGroupId(null); }
     setBatchId(id);
-    setConflict({ kind: 'none' });
+    clearConflict();
+  }
+
+  function setFacultyAt(index: number, id: number | null) {
+    setFacultyIds((ids) => {
+      const next = Array.from({ length: Math.max(ids.length, index + 1) }, (_, i) => ids[i] ?? null);
+      next[index] = id;
+      return next;
+    });
+    clearConflict();
+  }
+
+  function handleScopeChange(next: 'session' | 'single') {
+    setScope(next);
+    if (next === 'session' && existingEntry) {
+      setDay(existingEntry.day);
+      setSlotId(existingEntry.time_slot_id);
+    }
+    clearConflict();
   }
 
   async function save(force = false) {
     if (!isComplete) return;
     setSaveStatus('saving');
-    setConflict({ kind: 'none' });
+    clearConflict();
+
+    const base = {
+      batch_id: batchId!,
+      group_id: isLab ? groupId : null,
+      subject_id: subjectId!,
+      faculty_ids: isLab ? selectedFacultyIds : selectedFacultyIds.slice(0, 1),
+      room_id: roomId!,
+    };
 
     try {
+      let res;
+      let successMessage: string;
       if (isEditing) {
-        const entriesToUpdate = consecutiveSessionEntries.length > 1
-          ? consecutiveSessionEntries
-          : [existingEntry];
-
-        const updatePayloads = entriesToUpdate.map((sessionEntry) => ({
-          id: sessionEntry.id,
-          batch_id: batchId!,
-          group_id: selectedSubject?.type === 'lab' ? groupId : null,
-          subject_id: subjectId!,
-          faculty_ids: selectedSubject?.type === 'theory'
-            ? facultyIds.filter((id): id is number => id !== null).slice(0, 1)
-            : facultyIds.filter((id): id is number => id !== null),
-          room_id: roomId!,
-          day: sessionEntry.day,
-          time_slot_id: sessionEntry.time_slot_id,
-          version: sessionEntry.version,
-        }));
-
-        const res = await updateEntriesBulk(updatePayloads, force);
-
-        if (!Array.isArray(res) && res.status === 'warning') {
-          setSaveStatus('idle');
-          setConflict({ kind: 'warning', message: res.message, conflicting: res.conflicting_entry });
-          return;
-        }
-
-        setSaveStatus('saved');
-        qc.invalidateQueries({ queryKey: ['timetable-entries'] });
-        toast.success(
-          entriesToUpdate.length > 1
-            ? `${selectedSubject?.type === 'lab' ? 'Lab' : 'Class'} session updated (${entriesToUpdate.length} periods)`
-            : 'Entry updated'
-        );
-        onSaved();
+        res = await updateEntriesBulk(edited.map((entry) => ({
+          ...base,
+          id: entry.id,
+          day: canMove ? day : entry.day,
+          time_slot_id: canMove ? slotId! : entry.time_slot_id,
+          version: entry.version,
+        })), force);
+        successMessage = edited.length > 1 ? `Class updated (${edited.length} periods)` : 'Class updated';
       } else {
-        // New entry creation — use bulk endpoint to ensure "all-or-nothing" auto-fill for labs
-        const payloads = [];
-        const basePayload = {
-          batch_id: batchId!,
-          group_id: selectedSubject?.type === 'lab' ? groupId : null,
-          subject_id: subjectId!,
-          faculty_ids: selectedSubject?.type === 'theory'
-            ? facultyIds.filter((id): id is number => id !== null).slice(0, 1)
-            : facultyIds.filter((id): id is number => id !== null),
-          room_id: roomId!,
-          day: day!,
-          time_slot_id: slotId!,
-        };
-        payloads.push(basePayload);
-
-        let isAutoFilling = false;
-        if (selectedSubject?.type === 'lab' && selectedSubject.hours_per_week > 1) {
-          const currentSlot = slots.find((s) => s.id === slotId);
-          if (!currentSlot) {
-            setSaveStatus('idle');
-            toast.error('Selected time slot not found. Please refresh and try again.');
-            return;
-          }
-          const sortedAfter = slots
-            .filter((s) => s.sort_order > currentSlot.sort_order)
-            .sort((a, b) => a.sort_order - b.sort_order);
-          
-          const nextSlots = [];
-          let lastOrder = currentSlot.sort_order;
-          
-          for (const s of sortedAfter) {
-            if (s.is_break || s.sort_order !== lastOrder + 1) break;
-            nextSlots.push(s);
-            lastOrder = s.sort_order;
-            if (nextSlots.length === selectedSubject.hours_per_week - 1) break;
-          }
-          
-          const requiredExtra = selectedSubject.hours_per_week - 1;
-          if (nextSlots.length < requiredExtra) {
-            setSaveStatus('idle');
-            toast.error(
-              `Cannot fit ${selectedSubject.hours_per_week}-hour lab here. Only ${nextSlots.length + 1} consecutive slot(s) available before a break or end of day.`
-            );
-            return;
-          }
-          
-          for (const slot of nextSlots) {
-            payloads.push({ ...basePayload, time_slot_id: slot.id });
-          }
-          isAutoFilling = true;
-        }
-
-        const res = await createEntriesBulk(payloads, force);
-
-        // If not forced and backend returned a single warning response
-        if (!Array.isArray(res) && res.status === 'warning') {
-          setSaveStatus('idle');
-          setConflict({ kind: 'warning', message: res.message, conflicting: res.conflicting_entry });
-          return;
-        }
-
-        setSaveStatus('saved');
-        qc.invalidateQueries({ queryKey: ['timetable-entries'] });
-        
-        if (isAutoFilling) {
-          toast.success(`Lab scheduled — ${payloads.length} consecutive slots filled`);
-        } else {
-          toast.success('Entry added');
-        }
-        onSaved();
+        // One request for all periods, so that either all of them are saved or none
+        const slotIds = [
+          slotId!,
+          ...adjacentSlots(sortedSlots, slotId!, 1).slice(0, periodCount - 1).map((s) => s.id),
+        ];
+        res = await createEntriesBulk(slotIds.map((id) => ({ ...base, day, time_slot_id: id })), force);
+        successMessage = slotIds.length > 1 ? `Lab scheduled (${slotIds.length} periods)` : 'Class added';
       }
+
+      // Not saved yet: the backend wants the warning confirmed first
+      if (!Array.isArray(res) && res.status === 'warning') {
+        setSaveStatus('idle');
+        setConflict({ kind: 'warning', message: res.message, conflicting: res.conflicting_entry });
+        return;
+      }
+
+      setSaveStatus('saved');
+      qc.invalidateQueries({ queryKey: ['timetable-entries'] });
+      toast.success(successMessage);
+      onSaved();
     } catch (err: unknown) {
       setSaveStatus('error');
-      if (axios.isAxiosError(err)) {
-        const detail = err.response?.data?.detail ?? err.message;
-        if (err.response?.status === 409) {
-          setConflict({ kind: 'hard', message: String(detail) });
-        } else {
-          toast.error(String(detail));
-        }
+      const message = errorMessage(err, 'Failed to save. Please try again.');
+      if (axios.isAxiosError(err) && err.response?.status === 409) {
+        setConflict({ kind: 'hard', message });
+        qc.invalidateQueries({ queryKey: ['timetable-entries'] });
+      } else {
+        toast.error(message);
       }
     }
-  }
-
-  async function handleChange() {
-    // handleChange is effectively `save(false)` now, handled cleanly by the above logic.
-    // It's called when a user clicks a quick-change option directly.
-    return save(false);
   }
 
   async function handleDelete() {
     if (!existingEntry) return;
     setDeletePending(true);
     try {
-      await deleteEntry(existingEntry.id, true);
+      await deleteEntry(existingEntry.id, scope === 'session');
       qc.invalidateQueries({ queryKey: ['timetable-entries'] });
-      toast.success(
-        spanCount > 1
-          ? `${selectedSubject?.type === 'lab' ? 'Lab' : 'Class'} session deleted (${spanCount} periods removed)`
-          : 'Entry deleted'
-      );
+      toast.success(edited.length > 1 ? `Class deleted (${edited.length} periods)` : 'Class deleted');
       onClose();
-    } catch {
-      toast.error('Failed to delete entry');
+    } catch (err: unknown) {
+      toast.error(errorMessage(err, 'Failed to delete class'));
     } finally {
       setDeletePending(false);
     }
@@ -460,18 +408,56 @@ export function EntryModal({
 
   return (
     <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal-panel !max-w-xl !max-h-[98vh] min-h-[600px]">
+      <div role="dialog" aria-modal="true" aria-label={isEditing ? 'Edit class' : 'Add class'} className="modal-panel !max-w-xl !max-h-[98vh] min-h-[600px]">
         {/* Header */}
         <div className="flex items-center justify-between mb-5">
           <h2 className="text-base font-semibold text-slate-800">
             {isEditing ? 'Edit Entry' : 'Add Entry'}
           </h2>
-          <button onClick={onClose} className="btn-ghost p-1 rounded-lg">
+          <button aria-label="Close" onClick={onClose} className="btn-ghost p-1 rounded-lg">
             <X size={16} />
           </button>
         </div>
 
         <div className="space-y-4">
+          {isMultiPeriod && (
+            <fieldset className="rounded-lg border border-slate-200 p-3">
+              <legend className="label px-1 !mb-0">This class runs for {session.length} periods</legend>
+              <div className="flex flex-wrap gap-4 text-sm text-slate-700">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input type="radio" name="scope" checked={scope === 'session'} onChange={() => handleScopeChange('session')} />
+                  Change all {session.length} periods
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input type="radio" name="scope" checked={scope === 'single'} onChange={() => handleScopeChange('single')} />
+                  Only {existingEntry?.time_slot.label}
+                </label>
+              </div>
+            </fieldset>
+          )}
+
+          {/* When */}
+          {canMove && (
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="modal-day" className="label">Day</label>
+                <select id="modal-day" className="input text-sm" value={day} onChange={(e) => { setDay(e.target.value as DayOfWeek); clearConflict(); }}>
+                  {ALL_DAYS.filter((d) => d === day || !activeDays || activeDays.active_days.includes(d)).map((d) => (
+                    <option key={d} value={d}>{d}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="modal-slot" className="label">{isLab && !isEditing ? 'First period' : 'Period'}</label>
+                <select id="modal-slot" ref={slotSelectRef} className="input text-sm" value={slotId ?? ''} onChange={(e) => { setSlotId(Number(e.target.value)); clearConflict(); }}>
+                  {sortedSlots.filter((s) => !s.is_break || s.id === slotId).map((s) => (
+                    <option key={s.id} value={s.id}>{s.label} ({fmtSlotRange(s.start_time, s.end_time)})</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
           {/* Batch */}
           {(!defaultBatchId && !existingEntry) && (
             <div>
@@ -502,7 +488,7 @@ export function EntryModal({
             <div className="flex flex-wrap gap-2">
               {filteredSubjects.map((s) => {
                 const isSelected = subjectId === s.id;
-                const usageCount = entries.filter((e) => e.subject_id === s.id && !sessionEntryIds.has(e.id)).length;
+                const usageCount = entries.filter((e) => e.subject_id === s.id && !editedIds.has(e.id)).length;
                 // Labs: each group has its own hours_per_week quota, so total capacity = hours × groups.
                 // Theory: global limit = hours_per_week.
                 const numGroups = s.type === 'lab' ? (groups.length || 1) : 1;
@@ -513,7 +499,7 @@ export function EntryModal({
                   <button
                     key={s.id}
                     type="button"
-                    onClick={() => { setSubjectId(s.id); setConflict({ kind: 'none' }); if (s.type === 'theory') setGroupId(null); }}
+                    onClick={() => { setSubjectId(s.id); clearConflict(); if (s.type === 'theory') setGroupId(null); }}
                     className={`flex flex-col items-start px-3 py-2 rounded-lg border transition-all text-left min-w-[100px]
                       ${isSelected
                         ? 'border-brand-500/60 ring-1 ring-brand-500/60'
@@ -566,16 +552,12 @@ export function EntryModal({
                 <div className="flex flex-wrap gap-2">
                   {groups.map((g) => {
                     const isSelected = groupId === g.id;
-                    // A group is "already scheduled" if it has any entry for this lab subject
-                    // (on any day), excluding the session currently being edited.
-                    const scheduledEntry = entries.find(
-                      (e) => e.subject_id === subjectId && e.group_id === g.id && !sessionEntryIds.has(e.id)
-                    );
-                    const isScheduled = !!scheduledEntry;
-
-                    // Once a group is selected for this slot, lock other groups so they cannot be selected/switched
-                    const isLockedOut = groupId != null && !isSelected;
-                    const isDisabled = isScheduled || isLockedOut;
+                    const hoursLeft = groupHoursLeft(g.id);
+                    const isFull = hoursLeft <= 0;
+                    const isBusy = busyGroupIds.has(g.id);
+                    // An existing class keeps its group; delete it to give it to another one
+                    const isLockedOut = isEditing && !isSelected;
+                    const isDisabled = !isSelected && (isFull || isBusy || isLockedOut);
                     const theme = getGroupColorTheme(g.name);
 
                     return (
@@ -585,21 +567,23 @@ export function EntryModal({
                         onClick={() => {
                           if (!isDisabled) {
                             setGroupId(g.id);
-                            setConflict({ kind: 'none' });
+                            clearConflict();
                           }
                         }}
                         disabled={isDisabled}
                         title={
-                          isScheduled
-                            ? `Already scheduled on ${scheduledEntry.day}`
-                            : isLockedOut
-                              ? 'Lab group cannot be changed once selected for this slot'
-                              : undefined
+                          isLockedOut
+                            ? 'The group of an existing class cannot be changed'
+                            : isBusy
+                              ? 'This group already has a class in this period'
+                              : isFull
+                                ? 'All weekly hours of this lab are scheduled'
+                                : undefined
                         }
                         className={`flex flex-col items-start px-3 py-2 rounded-lg border transition-all text-left min-w-[95px]
                           ${
                             isSelected
-                              ? `${theme.selectedCard} font-semibold shadow-xs`
+                              ? `${theme.selectedCard} font-semibold shadow-sm`
                               : isDisabled
                                 ? 'border-slate-200 bg-slate-50 opacity-40 cursor-not-allowed pointer-events-none'
                                 : `${theme.unselectedCard}`
@@ -611,19 +595,13 @@ export function EntryModal({
                             {g.name}
                           </span>
                         </span>
-                        {isScheduled ? (
-                          <span className="text-[9px] mt-1 px-1.5 py-0.5 rounded bg-green-100 text-green-700 font-mono font-medium">
-                            ✓ {scheduledEntry.day}
-                          </span>
-                        ) : isSelected ? (
-                          <span className={`text-[9px] mt-1 px-1.5 py-0.5 rounded border font-mono font-medium ${theme.badge}`}>
-                            Selected
-                          </span>
-                        ) : isLockedOut ? (
-                          <span className="text-[9px] mt-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-400 font-mono">
-                            Locked
-                          </span>
-                        ) : null}
+                        <span className={`text-[9px] mt-1 px-1.5 py-0.5 rounded font-mono font-medium ${isSelected ? `border ${theme.badge}` : 'bg-slate-100 text-slate-500'}`}>
+                          {isBusy && !isSelected
+                            ? 'Busy now'
+                            : isFull
+                              ? '✓ All hours set'
+                              : `${hoursLeft} hr${hoursLeft === 1 ? '' : 's'} left`}
+                        </span>
                       </button>
                     );
                   })}
@@ -632,10 +610,27 @@ export function EntryModal({
             </div>
           )}
 
+          {/* Length of a new lab */}
+          {isLab && !isEditing && (
+            <div>
+              <label htmlFor="modal-periods" className="label">Length</label>
+              <select id="modal-periods" className="input text-sm" value={periodCount} onChange={(e) => { setChosenPeriods(Number(e.target.value)); clearConflict(); }}>
+                {Array.from({ length: maxPeriods }, (_, i) => i + 1).map((n) => (
+                  <option key={n} value={n}>{n} {n === 1 ? 'period' : 'periods in a row'}</option>
+                ))}
+              </select>
+              {selectedSubject && periodCount < selectedSubject.hours_per_week && (
+                <p className="text-[11px] text-slate-500 mt-1">
+                  This lab needs {selectedSubject.hours_per_week} hours a week per group. Add the rest as another session.
+                </p>
+              )}
+            </div>
+          )}
+
           {/* Faculty */}
           <div>
             <label className="label">
-              {selectedSubject?.type === 'lab' ? 'Faculty' : 'Faculty'}
+              Faculty
             </label>
             
             {selectedSubject?.type === 'lab' ? (
@@ -655,14 +650,10 @@ export function EntryModal({
                         .filter(f => f.role === 'professor')
                         .map(f => ({ value: f.id, label: f.name, sublabel: 'Prof.' }))}
                       value={facultyIds[index] ?? null}
-                      onChange={(v) => {
-                        const newIds = [...facultyIds];
-                        newIds[index] = v as number;
-                        setFacultyIds(newIds);
-                        setConflict({ kind: 'none' });
-                      }}
+                      onChange={(v) => setFacultyAt(index, v as number)}
+                      onClear={() => setFacultyAt(index, null)}
                       placeholder={`Professor ${index + 1}…`}
-                      onAddNew={(q) => setQuickCreate({ type: 'faculty', initial: q })}
+                      onAddNew={(q) => setQuickCreate({ type: 'faculty', initial: q, role: 'professor', index })}
                       addNewLabel="Add new professor"
                     />
                   ))}
@@ -682,14 +673,10 @@ export function EntryModal({
                         .filter(f => f.role === 'teaching_assistant')
                         .map(f => ({ value: f.id, label: f.name, sublabel: 'TA' }))}
                       value={facultyIds[index] ?? null}
-                      onChange={(v) => {
-                        const newIds = [...facultyIds];
-                        newIds[index] = v as number;
-                        setFacultyIds(newIds);
-                        setConflict({ kind: 'none' });
-                      }}
+                      onChange={(v) => setFacultyAt(index, v as number)}
+                      onClear={() => setFacultyAt(index, null)}
                       placeholder={`Teaching Assistant ${index - 1}…`}
-                      onAddNew={(q) => setQuickCreate({ type: 'faculty', initial: q })}
+                      onAddNew={(q) => setQuickCreate({ type: 'faculty', initial: q, role: 'teaching_assistant', index })}
                       addNewLabel="Add new TA"
                     />
                   ))}
@@ -714,14 +701,10 @@ export function EntryModal({
                             sublabel: f.role === 'teaching_assistant' ? 'TA' : 'Prof.',
                           }))}
                           value={facultyIds[index] ?? null}
-                          onChange={(v) => {
-                            const newIds = [...facultyIds];
-                            newIds[index] = v as number;
-                            setFacultyIds(newIds);
-                            setConflict({ kind: 'none' });
-                          }}
+                          onChange={(v) => setFacultyAt(index, v as number)}
+                      onClear={() => setFacultyAt(index, null)}
                           placeholder={`Additional faculty ${i + 1}…`}
-                          onAddNew={(q) => setQuickCreate({ type: 'faculty', initial: q })}
+                          onAddNew={(q) => setQuickCreate({ type: 'faculty', initial: q, role: 'professor', index })}
                           addNewLabel="Add new faculty"
                         />
                       );
@@ -749,35 +732,21 @@ export function EntryModal({
                 value={facultyIds[0] ?? null}
                 onChange={(v) => { 
                   setFacultyIds([v as number]); 
-                  setConflict({ kind: 'none' }); 
+                  clearConflict(); 
                 }}
                 placeholder="Select faculty…"
-                onAddNew={(q) => setQuickCreate({ type: 'faculty', initial: q })}
+                onAddNew={(q) => setQuickCreate({ type: 'faculty', initial: q, role: 'professor', index: 0 })}
                 addNewLabel="Add new faculty"
               />
             )}
 
             {quickCreate?.type === 'faculty' && (
               <QuickCreate
+                key={quickCreate.index}
                 type="faculty"
                 initialName={quickCreate.initial}
-                onCreated={(id) => {
-                  if (selectedSubject?.type === 'lab') {
-                    // Find first empty slot or add a new extra one
-                    const emptyIdx = facultyIds.findIndex(f => f == null);
-                    if (emptyIdx !== -1) {
-                      const newIds = [...facultyIds];
-                      newIds[emptyIdx] = id;
-                      setFacultyIds(newIds);
-                    } else {
-                      setFacultyIds([...facultyIds, id]);
-                      setExtraSlots(s => s + 1);
-                    }
-                  } else {
-                    setFacultyIds([id]);
-                  }
-                  setQuickCreate(null);
-                }}
+                facultyRole={quickCreate.role}
+                onCreated={(id) => { setFacultyAt(quickCreate.index, id); setQuickCreate(null); }}
                 onCancel={() => setQuickCreate(null)}
               />
             )}
@@ -793,7 +762,7 @@ export function EntryModal({
                 label: r.name,
               }))}
               value={roomId}
-              onChange={(v) => { setRoomId(v as number); setConflict({ kind: 'none' }); }}
+              onChange={(v) => { setRoomId(v as number); clearConflict(); }}
               placeholder="Select room…"
               onAddNew={(q) => setQuickCreate({ type: 'room', initial: q })}
               addNewLabel="Add new room"
@@ -813,7 +782,7 @@ export function EntryModal({
             <HardConflictAlert
               message={conflict.message}
               conflicting={conflict.conflicting}
-              onClose={() => setConflict({ kind: 'none' })}
+              onClose={() => clearConflict()}
             />
           )}
           {conflict.kind === 'warning' && (
@@ -822,10 +791,8 @@ export function EntryModal({
               conflicting={conflict.conflicting}
               loading={saveStatus === 'saving'}
               onAddAnyway={() => save(true)}
-              onChooseDifferent={() => {
-                setConflict({ kind: 'none' });
-                setSlotId(null);
-              }}
+              chooseLabel={canMove ? 'Choose Different Slot' : 'Go Back'}
+              onChooseDifferent={() => { clearConflict(); slotSelectRef.current?.focus(); }}
             />
           )}
         </div>
@@ -841,7 +808,7 @@ export function EntryModal({
                 className="btn btn-sm btn-danger"
               >
                 <Trash2 size={13} />
-                {deletePending ? 'Deleting…' : spanCount > 1 ? `Delete Session (${spanCount}h)` : 'Delete'}
+                {deletePending ? 'Deleting…' : edited.length > 1 ? `Delete All ${edited.length} Periods` : isMultiPeriod ? 'Delete This Period' : 'Delete'}
               </button>
             )}
           </div>
@@ -851,7 +818,7 @@ export function EntryModal({
             </button>
             <button
               type="button"
-              onClick={handleChange}
+              onClick={() => save(false)}
               disabled={!isComplete || saveStatus === 'saving' || conflict.kind === 'hard'}
               className="btn btn-sm btn-primary"
             >
@@ -864,13 +831,13 @@ export function EntryModal({
 
       {confirmDelete && (
         <ConfirmModal
-          title={spanCount > 1 ? `Delete ${selectedSubject?.type === 'lab' ? 'Lab' : 'Class'} Session` : 'Delete Entry'}
+          title="Delete Class"
           message={
-            spanCount > 1
-              ? `This ${selectedSubject?.type === 'lab' ? 'lab' : 'class'} session spans ${spanCount} consecutive periods (${existingEntry?.subject.name}${existingEntry?.group ? ` • ${existingEntry.group.name}` : ''}). Deleting it will atomically remove all ${spanCount} periods.`
-              : `Are you sure you want to delete this class entry (${existingEntry?.subject.name})? This action cannot be undone.`
+            edited.length > 1
+              ? `This deletes all ${edited.length} periods of ${existingEntry?.subject.name}${existingEntry?.group ? ` for ${existingEntry.group.name}` : ''} on ${existingEntry?.day}. To delete one period, go back and choose "Only ${existingEntry?.time_slot.label}".`
+              : `Delete ${existingEntry?.subject.name} on ${existingEntry?.day}, ${existingEntry?.time_slot.label}? This cannot be undone.`
           }
-          confirmText={spanCount > 1 ? `Delete All ${spanCount} Periods` : 'Delete'}
+          confirmText={edited.length > 1 ? `Delete All ${edited.length} Periods` : 'Delete'}
           danger={true}
           onConfirm={() => {
             setConfirmDelete(false);
