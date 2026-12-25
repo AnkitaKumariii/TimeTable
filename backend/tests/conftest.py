@@ -1,3 +1,14 @@
+import os
+import tempfile
+
+# Must happen before the app is imported: starting the app creates tables and an
+# admin account, and that must never touch the database configured in .env.
+_tmp = tempfile.TemporaryDirectory()
+os.environ["DATABASE_URL"] = f"sqlite:///{_tmp.name}/startup.db"
+os.environ["JWT_SECRET_KEY"] = "test-only-secret"
+os.environ["ADMIN_USERNAME"] = "admin"
+os.environ["ADMIN_PASSWORD"] = "changeme"
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine

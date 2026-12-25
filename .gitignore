@@ -20,6 +20,7 @@ build/
 
 # Database files (dev only)
 *.db
+*.sqlite
 *.sqlite3
 
 # Logs

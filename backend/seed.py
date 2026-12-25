@@ -9,34 +9,18 @@ from __future__ import annotations
 import json
 from datetime import time
 
-from app.auth import get_password_hash
-from app.config import get_settings
-from app.database import Base, SessionLocal, engine
-from app.models import DayOfWeek, Setting, TimeSlot, User, UserRole
-
-settings = get_settings()
+from app.database import SessionLocal
+from app.main import seed_admin
+from app.migrate import init_db
+from app.models import DayOfWeek, Setting, TimeSlot
 
 
 def seed():
-    # Ensure tables exist
-    Base.metadata.create_all(bind=engine)
+    init_db()
+    seed_admin()
     db = SessionLocal()
 
     try:
-        # ── Admin user ────────────────────────────────────────────────────────
-        if not db.query(User).filter(User.username == settings.admin_username).first():
-            db.add(
-                User(
-                    username=settings.admin_username,
-                    hashed_password=get_password_hash(settings.admin_password),
-                    role=UserRole.admin,
-                    is_active=True,
-                )
-            )
-            print(f"✓ Created admin user '{settings.admin_username}'")
-        else:
-            print(f"  Admin user '{settings.admin_username}' already exists")
-
         # ── Default time slots ────────────────────────────────────────────────
         default_slots = [
             TimeSlot(label="Period 1", start_time=time(9, 0),  end_time=time(10, 0), sort_order=1,  is_break=False),

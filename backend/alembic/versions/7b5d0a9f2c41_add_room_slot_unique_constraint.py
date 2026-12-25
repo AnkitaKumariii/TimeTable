@@ -7,6 +7,7 @@ Create Date: 2026-09-23 00:00:00.000000
 """
 from typing import Sequence, Union
 
+import sqlalchemy as sa
 from alembic import op
 
 
@@ -17,11 +18,52 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _separate_shared_rooms(bind) -> None:
+    """Give classes that share a room and slot a placeholder room each.
+
+    Classes from before rooms existed all sit in "Unassigned", so the new
+    constraint would fail. Moving them keeps every class.
+    """
+    rows = bind.execute(sa.text(
+        "SELECT e.id, e.room_id, e.day, e.time_slot_id, r.name FROM timetable_entries e "
+        "JOIN rooms r ON r.id = e.room_id ORDER BY e.id"
+    )).fetchall()
+    seen: dict[tuple, int] = {}
+    for entry_id, room_id, day, slot_id, room_name in rows:
+        key = (room_id, day, slot_id)
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] == 1:
+            continue
+        name = f"{room_name[:80]} (shared {seen[key]})"
+        bind.execute(sa.text("INSERT OR IGNORE INTO rooms (name) VALUES (:name)"), {"name": name})
+        bind.execute(
+            sa.text(
+                "UPDATE timetable_entries SET room_id = (SELECT id FROM rooms WHERE name = :name) "
+                "WHERE id = :id"
+            ),
+            {"name": name, "id": entry_id},
+        )
+
+
 def upgrade() -> None:
+    bind = op.get_bind()
+    _separate_shared_rooms(bind)
+
+    # Rebuilding the table can cascade into the teacher links, so keep a copy.
+    links = bind.execute(
+        sa.text("SELECT entry_id, faculty_id FROM timetable_entry_faculty")
+    ).fetchall()
+
     with op.batch_alter_table("timetable_entries", schema=None) as batch_op:
         batch_op.create_unique_constraint(
             "uq_room_day_slot",
             ["room_id", "day", "time_slot_id"],
+        )
+
+    for entry_id, faculty_id in links:
+        bind.execute(
+            sa.text("INSERT OR IGNORE INTO timetable_entry_faculty VALUES (:entry, :faculty)"),
+            {"entry": entry_id, "faculty": faculty_id},
         )
 
     op.execute(

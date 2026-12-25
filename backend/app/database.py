@@ -1,12 +1,91 @@
 from __future__ import annotations
 
-from sqlalchemy import create_engine, event
-from sqlalchemy.orm import DeclarativeBase, sessionmaker
+import sqlite3
+
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import NullPool
 
 from app.config import get_settings
 
 settings = get_settings()
+
+
+def _translate_libsql_error(exc: ValueError) -> Exception:
+    """Map a libsql error onto the sqlite3 exception SQLAlchemy understands.
+
+    The driver raises a bare ValueError for everything, so SQLAlchemy never
+    turns constraint failures into IntegrityError unless we translate them.
+    """
+    message = str(exc)
+    lowered = message.lower()
+    if any(s in lowered for s in ("constraint", "double-booked")):
+        return sqlite3.IntegrityError(message)
+    return sqlite3.OperationalError(message)
+
+
+class LibsqlCursor:
+    """Cursor proxy that raises sqlite3 exceptions."""
+
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+    def _call(self, method, *args):
+        try:
+            return method(*args)
+        except ValueError as exc:
+            raise _translate_libsql_error(exc) from exc
+
+    def execute(self, *args):
+        self._call(self._cursor.execute, *args)
+        return self
+
+    def executemany(self, *args):
+        self._call(self._cursor.executemany, *args)
+        return self
+
+    def fetchone(self):
+        return self._call(self._cursor.fetchone)
+
+    def fetchmany(self, *args):
+        return self._call(self._cursor.fetchmany, *args)
+
+    def fetchall(self):
+        return self._call(self._cursor.fetchall)
+
+
+class LibsqlConnection:
+    """Connection proxy that makes libsql look like sqlite3 to SQLAlchemy."""
+
+    def __init__(self, connection):
+        self._connection = connection
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    @property
+    def isolation_level(self):
+        return self._connection.isolation_level
+
+    @isolation_level.setter
+    def isolation_level(self, value):
+        if value != self._connection.isolation_level:
+            raise ValueError(f"unsupported isolation_level for libsql: {value}")
+
+    def cursor(self):
+        return LibsqlCursor(self._connection.cursor())
+
+    def commit(self):
+        try:
+            self._connection.commit()
+        except ValueError as exc:
+            raise _translate_libsql_error(exc) from exc
+
+    def create_function(self, *args, **kwargs):
+        pass  # Prevent SQLAlchemy SQLite dialect from crashing
 
 
 def _build_engine():
@@ -36,29 +115,7 @@ def _build_engine():
         auth_token = settings.turso_auth_token
 
         def _creator():
-            conn = libsql.connect(database=url, auth_token=auth_token)
-
-            class LibsqlConnectionWrapper:
-                def __init__(self, c):
-                    self._c = c
-
-                @property
-                def isolation_level(self):
-                    return self._c.isolation_level
-
-                @isolation_level.setter
-                def isolation_level(self, value):
-                    if value != self._c.isolation_level:
-                        import sqlalchemy.exc
-                        raise ValueError(f"unsupported isolation_level for libsql: {value}")
-
-                def __getattr__(self, name):
-                    return getattr(self._c, name)
-
-                def create_function(self, *args, **kwargs):
-                    pass  # Prevent SQLAlchemy SQLite dialect from crashing
-
-            return LibsqlConnectionWrapper(conn)
+            return LibsqlConnection(libsql.connect(database=url, auth_token=auth_token))
 
         engine = create_engine(
             "sqlite://",          # use SQLite dialect
@@ -89,6 +146,16 @@ def _enable_sqlite_foreign_keys(dbapi_connection, connection_record):  # noqa: A
         cursor.close()
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+def lock_for_write(db: Session) -> None:
+    """Take SQLite's single write lock before reading anything we validate against.
+
+    SQLite ignores SELECT ... FOR UPDATE. Any UPDATE statement takes the write
+    lock, even one that matches no rows, so two requests can no longer both pass
+    a check and then both save. The lock is released on commit or rollback.
+    """
+    db.execute(text("UPDATE settings SET value = value WHERE 1 = 0"))
 
 
 class Base(DeclarativeBase):

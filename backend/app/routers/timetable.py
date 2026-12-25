@@ -4,12 +4,13 @@ from __future__ import annotations
 import json
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
-from app.deps import get_current_user, get_db
+from app.deps import get_current_user, get_db, get_write_db, require_admin
 from app.models import (
     Batch,
     BatchGroup,
@@ -58,6 +59,11 @@ def _fmt_time(t) -> str:
     return str(t)
 
 
+def _active_days(db: Session) -> list[DayOfWeek]:
+    row = db.query(Setting).filter(Setting.key == ACTIVE_DAYS_KEY).first()
+    return [DayOfWeek(d) for d in json.loads(row.value)] if row else DEFAULT_ACTIVE_DAYS
+
+
 def _slot_label(slot: TimeSlot) -> str:
     return f"{slot.label} ({_fmt_time(slot.start_time)}–{_fmt_time(slot.end_time)})"
 
@@ -72,22 +78,26 @@ def _check_conflicts(
     room_id: int,
     group_id: Optional[int] = None,
     exclude_entry_id: Optional[int] = None,
-    lock_subject: bool = False,
 ) -> EntryCheckResponse:
     """Run conflict + adjacency + limit checks. Returns structured result."""
 
     faculties = db.query(Faculty).filter(Faculty.id.in_(faculty_ids)).all()
     current_slot = db.query(TimeSlot).filter(TimeSlot.id == time_slot_id).first()
     
-    subject_q = db.query(Subject).filter(Subject.id == subject_id)
-    if lock_subject:
-        subject_q = subject_q.with_for_update()
-    subject = subject_q.first()
-
+    subject = db.query(Subject).filter(Subject.id == subject_id).first()
     room = db.query(Room).filter(Room.id == room_id).first()
 
     if not faculties or not current_slot or not subject or not room:
         return EntryCheckResponse(status="ok")
+
+    # Slots can no longer overlap, but older databases may still contain some.
+    clashing_slot_ids = [
+        slot_id
+        for (slot_id,) in db.query(TimeSlot.id).filter(
+            TimeSlot.start_time < current_slot.end_time,
+            TimeSlot.end_time > current_slot.start_time,
+        )
+    ]
 
     # ── 0. Weekly Limit Check ──────────────────────────────────────────────────
     if subject.type == SubjectType.lab and group_id is not None:
@@ -136,7 +146,7 @@ def _check_conflicts(
         .filter(
             TimetableEntry.faculties.any(Faculty.id.in_(faculty_ids)),
             TimetableEntry.day == day,
-            TimetableEntry.time_slot_id == time_slot_id,
+            TimetableEntry.time_slot_id.in_(clashing_slot_ids),
         )
     )
     if exclude_entry_id:
@@ -170,7 +180,7 @@ def _check_conflicts(
         .filter(
             TimetableEntry.room_id == room_id,
             TimetableEntry.day == day,
-            TimetableEntry.time_slot_id == time_slot_id,
+            TimetableEntry.time_slot_id.in_(clashing_slot_ids),
         )
     )
     if exclude_entry_id:
@@ -320,11 +330,98 @@ def _load_entry(db: Session, entry_id: int) -> TimetableEntry:
     return entry
 
 
-def _validate_faculties(db: Session, faculty_ids: list[int]) -> list[Faculty]:
+def _validate_assignment(
+    db: Session,
+    *,
+    faculty_ids: list[int],
+    batch_id: int,
+    group_id: Optional[int],
+    subject_id: int,
+    day: DayOfWeek,
+    time_slot_id: int,
+    room_id: int,
+    current: Optional[TimetableEntry] = None,
+) -> list[Faculty]:
+    """Check everything that does not depend on other people's classes, plus
+    whether the batch or group is free. Shared by create, update and check.
+
+    `current` is the entry being edited, if any. Returns the faculty records.
+    """
+    if not faculty_ids:
+        raise HTTPException(status_code=422, detail="Select at least one faculty member")
     faculties = db.query(Faculty).filter(Faculty.id.in_(faculty_ids)).all()
     if len(faculties) != len(faculty_ids):
         raise HTTPException(status_code=404, detail="One or more Faculty not found")
+
+    if not db.get(Batch, batch_id):
+        raise HTTPException(status_code=404, detail="Batch not found")
+    subject = db.get(Subject, subject_id)
+    if not subject:
+        raise HTTPException(status_code=404, detail="Subject not found")
+    slot = db.get(TimeSlot, time_slot_id)
+    if not slot:
+        raise HTTPException(status_code=404, detail="Time slot not found")
+    if not db.get(Room, room_id):
+        raise HTTPException(status_code=404, detail="Room not found")
+
+    # A class already sitting on a hidden day or break may still be edited in place.
+    if (current is None or current.day != day) and day not in _active_days(db):
+        raise HTTPException(
+            status_code=422,
+            detail=f"{day.value} is not an active day. Turn it on in Settings first.",
+        )
+    if slot.is_break and (current is None or current.time_slot_id != time_slot_id):
+        raise HTTPException(
+            status_code=422, detail=f"'{slot.label}' is a break, so no class can be scheduled in it"
+        )
+
+    if group_id is not None:
+        group = db.get(BatchGroup, group_id)
+        if not group:
+            raise HTTPException(status_code=404, detail="Batch group not found")
+        if group.batch_id != batch_id:
+            raise HTTPException(status_code=422, detail="Group does not belong to the selected batch")
+
+    if subject.batch_id != batch_id:
+        raise HTTPException(status_code=422, detail="Subject does not belong to the selected batch")
+    if subject.type == SubjectType.theory and group_id is not None:
+        raise HTTPException(status_code=422, detail="Theory subjects cannot be assigned to a specific group")
+    if subject.type == SubjectType.lab and group_id is None:
+        raise HTTPException(status_code=422, detail="Lab subjects must be assigned to a specific group")
+    if subject.type == SubjectType.theory and len(faculty_ids) > 1:
+        raise HTTPException(status_code=422, detail="Theory subjects can only have one assigned faculty")
+
+    # The batch (theory) or group (lab) must be free in this slot
+    existing_q = db.query(TimetableEntry).filter(
+        TimetableEntry.batch_id == batch_id,
+        TimetableEntry.day == day,
+        TimetableEntry.time_slot_id == time_slot_id,
+    )
+    if current is not None:
+        existing_q = existing_q.filter(TimetableEntry.id != current.id)
+
+    if existing_q.filter(TimetableEntry.group_id.is_(None)).first():
+        raise HTTPException(status_code=409, detail="This batch already has a theory class at this slot")
+    if group_id is None:
+        if existing_q.first():
+            raise HTTPException(status_code=409, detail="This batch already has lab sessions running at this slot")
+    elif existing_q.filter(TimetableEntry.group_id == group_id).first():
+        raise HTTPException(status_code=409, detail="This group already has a class at this slot")
+
     return faculties
+
+
+def _warning_response(message: str, conflicting: Optional[ConflictingEntry]) -> JSONResponse:
+    """HTTP 200 answer meaning: nothing was saved, confirm with force=true."""
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": "warning",
+            "message": message,
+            "conflicting_entry": conflicting.model_dump() if conflicting else None,
+            "entry": None,
+        },
+    )
 
 
 # ── Entries endpoints ──────────────────────────────────────────────────────────
@@ -362,6 +459,10 @@ def check_entry(
     _: User = Depends(get_current_user),
 ):
     """Pre-flight check — does NOT create anything."""
+    try:
+        _validate_assignment(db, **payload.model_dump())
+    except HTTPException as exc:
+        return EntryCheckResponse(status="conflict", message=exc.detail)
     return _check_conflicts(
         db,
         faculty_ids=payload.faculty_ids,
@@ -382,23 +483,14 @@ def check_entry(
 def create_entry(
     payload: EntryCreate,
     force: bool = Query(default=False, description="Set true to save despite a warning"),
-    db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    db: Session = Depends(get_write_db),
+    _: User = Depends(require_admin),
 ):
     entry_response = _create_single_entry(db, payload, force)
     
     # If it's a warning and we're not forcing, entry is not created
     if entry_response.status == "warning" and not force:
-        from fastapi.responses import JSONResponse
-        return JSONResponse(
-            status_code=200,
-            content={
-                "status": "warning",
-                "message": entry_response.message,
-                "conflicting_entry": entry_response.conflicting_entry.model_dump() if entry_response.conflicting_entry else None,
-                "entry": None,
-            },
-        )
+        return _warning_response(entry_response.message, entry_response.conflicting_entry)
         
     db.commit()
     
@@ -408,57 +500,7 @@ def create_entry(
     return entry_response
 
 def _create_single_entry(db: Session, payload: EntryCreate, force: bool) -> EntryCreateResponse:
-    faculties = _validate_faculties(db, payload.faculty_ids)
-        
-    for model, fid, label in [
-        (Batch, payload.batch_id, "Batch"),
-        (Subject, payload.subject_id, "Subject"),
-        (TimeSlot, payload.time_slot_id, "Time slot"),
-        (Room, payload.room_id, "Room"),
-    ]:
-        if not db.query(model).filter(model.id == fid).first():
-            raise HTTPException(status_code=404, detail=f"{label} not found")
-
-    if payload.group_id is not None:
-        group = db.query(BatchGroup).filter(BatchGroup.id == payload.group_id).first()
-        if not group:
-            raise HTTPException(status_code=404, detail="Batch group not found")
-        if group.batch_id != payload.batch_id:
-            raise HTTPException(status_code=422, detail="Group does not belong to the selected batch")
-
-    # Validate subject belongs to the selected batch and type matches group presence
-    subject = db.query(Subject).filter(Subject.id == payload.subject_id).first()
-    if subject.batch_id != payload.batch_id:
-        raise HTTPException(
-            status_code=422,
-            detail="Subject does not belong to the selected batch",
-        )
-    if subject.type == SubjectType.theory and payload.group_id is not None:
-        raise HTTPException(status_code=422, detail="Theory subjects cannot be assigned to a specific group")
-    if subject.type == SubjectType.lab and payload.group_id is None:
-        raise HTTPException(status_code=422, detail="Lab subjects must be assigned to a specific group")
-        
-    if subject.type == SubjectType.theory and len(payload.faculty_ids) > 1:
-        raise HTTPException(status_code=422, detail="Theory subjects can only have one assigned faculty")
-
-    # Check unique constraint (batch + day + slot)
-    existing_q = db.query(TimetableEntry).filter(
-        TimetableEntry.batch_id == payload.batch_id,
-        TimetableEntry.day == payload.day,
-        TimetableEntry.time_slot_id == payload.time_slot_id,
-    )
-    
-    if payload.group_id is None:
-        if existing_q.filter(TimetableEntry.group_id.is_(None)).first():
-            raise HTTPException(status_code=409, detail="This batch already has a theory class at this slot")
-        if existing_q.filter(TimetableEntry.group_id.isnot(None)).first():
-            raise HTTPException(status_code=409, detail="This batch already has lab sessions running at this slot")
-    else:
-        if existing_q.filter(TimetableEntry.group_id == payload.group_id).first():
-            raise HTTPException(status_code=409, detail="This group already has a class at this slot")
-        if existing_q.filter(TimetableEntry.group_id.is_(None)).first():
-            raise HTTPException(status_code=409, detail="This batch already has a theory class at this slot")
-
+    faculties = _validate_assignment(db, **payload.model_dump())
     check = _check_conflicts(
         db,
         faculty_ids=payload.faculty_ids,
@@ -468,7 +510,6 @@ def _create_single_entry(db: Session, payload: EntryCreate, force: bool) -> Entr
         subject_id=payload.subject_id,
         room_id=payload.room_id,
         group_id=payload.group_id,
-        lock_subject=True,
     )
 
     # Hard conflict → block
@@ -508,10 +549,10 @@ def _create_single_entry(db: Session, payload: EntryCreate, force: bool) -> Entr
     summary="Create multiple entries in a single transaction",
 )
 def create_entries_bulk(
-    payloads: List[EntryCreate],
+    payloads: List[EntryCreate] = Body(..., min_length=1, max_length=12),
     force: bool = Query(default=False, description="Set true to save despite a warning"),
-    db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    db: Session = Depends(get_write_db),
+    _: User = Depends(require_admin),
 ):
     """
     Creates multiple entries. If any entry has a hard conflict (409), the entire
@@ -528,23 +569,14 @@ def create_entries_bulk(
             except HTTPException as exc:
                 db.rollback()
                 if len(payloads) > 1:
-                    detail_msg = f"Cannot schedule {len(payloads)}-period lab (all slots rolled back): conflict in {slot_name} — {exc.detail}"
+                    detail_msg = f"Cannot schedule {len(payloads)}-period session (all slots rolled back): conflict in {slot_name} — {exc.detail}"
                     raise HTTPException(status_code=exc.status_code, detail=detail_msg)
                 raise exc
 
             if resp.status == "warning" and not force:
                 db.rollback()
-                warning_msg = f"Lab auto-fill warning at {slot_name}: {resp.message}" if len(payloads) > 1 else resp.message
-                from fastapi.responses import JSONResponse
-                return JSONResponse(
-                    status_code=200,
-                    content={
-                        "status": "warning",
-                        "message": warning_msg,
-                        "conflicting_entry": resp.conflicting_entry.model_dump() if resp.conflicting_entry else None,
-                        "entry": None,
-                    },
-                )
+                warning_msg = f"Session warning at {slot_name}: {resp.message}" if len(payloads) > 1 else resp.message
+                return _warning_response(warning_msg, resp.conflicting_entry)
             responses.append(resp)
             
         db.commit()
@@ -557,9 +589,9 @@ def create_entries_bulk(
             final_responses.append(resp)
             
         return final_responses
-    except Exception as e:
+    except Exception:
         db.rollback()
-        raise e
+        raise
 
 
 def _update_single_entry(
@@ -588,59 +620,19 @@ def _update_single_entry(
     eff_day = update_data.get("day", entry.day)
     eff_slot_id = update_data.get("time_slot_id", entry.time_slot_id)
     eff_room_id = update_data.get("room_id", entry.room_id)
-    if not db.query(Batch).filter(Batch.id == eff_batch_id).first():
-        raise HTTPException(status_code=404, detail="Batch not found")
-    if not db.query(TimeSlot).filter(TimeSlot.id == eff_slot_id).first():
-        raise HTTPException(status_code=404, detail="Time slot not found")
-    if not db.query(Room).filter(Room.id == eff_room_id).first():
-        raise HTTPException(status_code=404, detail="Room not found")
-    updated_faculties = _validate_faculties(db, eff_faculty_ids)
-
     eff_group_id = update_data.get("group_id", entry.group_id)
-    if "group_id" in update_data and update_data["group_id"] is None:
-        eff_group_id = None
 
-    if eff_group_id is not None:
-        group = db.query(BatchGroup).filter(BatchGroup.id == eff_group_id).first()
-        if not group:
-            raise HTTPException(status_code=404, detail="Batch group not found")
-        if group.batch_id != eff_batch_id:
-            raise HTTPException(status_code=422, detail="Group does not belong to the selected batch")
-
-    # Validate subject belongs to the effective batch
-    eff_subject = db.query(Subject).filter(Subject.id == eff_subject_id).first()
-    if not eff_subject:
-        raise HTTPException(status_code=404, detail="Subject not found")
-    if eff_subject.batch_id != eff_batch_id:
-        raise HTTPException(
-            status_code=422,
-            detail="Subject does not belong to the selected batch",
-        )
-    if eff_subject.type == SubjectType.theory and eff_group_id is not None:
-        raise HTTPException(status_code=422, detail="Theory subjects cannot be assigned to a specific group")
-    if eff_subject.type == SubjectType.lab and eff_group_id is None:
-        raise HTTPException(status_code=422, detail="Lab subjects must be assigned to a specific group")
-    if eff_subject.type == SubjectType.theory and len(eff_faculty_ids) > 1:
-        raise HTTPException(status_code=422, detail="Theory subjects can only have one assigned faculty")
-
-    # Check unique constraints
-    existing_q = db.query(TimetableEntry).filter(
-        TimetableEntry.batch_id == eff_batch_id,
-        TimetableEntry.day == eff_day,
-        TimetableEntry.time_slot_id == eff_slot_id,
-        TimetableEntry.id != entry_id,
+    updated_faculties = _validate_assignment(
+        db,
+        faculty_ids=eff_faculty_ids,
+        batch_id=eff_batch_id,
+        group_id=eff_group_id,
+        subject_id=eff_subject_id,
+        day=eff_day,
+        time_slot_id=eff_slot_id,
+        room_id=eff_room_id,
+        current=entry,
     )
-    
-    if eff_group_id is None:
-        if existing_q.filter(TimetableEntry.group_id.is_(None)).first():
-            raise HTTPException(status_code=409, detail="This batch already has a theory class at this slot")
-        if existing_q.filter(TimetableEntry.group_id.isnot(None)).first():
-            raise HTTPException(status_code=409, detail="This batch already has lab sessions running at this slot")
-    else:
-        if existing_q.filter(TimetableEntry.group_id == eff_group_id).first():
-            raise HTTPException(status_code=409, detail="This group already has a class at this slot")
-        if existing_q.filter(TimetableEntry.group_id.is_(None)).first():
-            raise HTTPException(status_code=409, detail="This batch already has a theory class at this slot")
 
     check = _check_conflicts(
         db,
@@ -652,7 +644,6 @@ def _update_single_entry(
         room_id=eff_room_id,
         group_id=eff_group_id,
         exclude_entry_id=entry_id,
-        lock_subject=True,
     )
 
     if check.status == "conflict":
@@ -667,11 +658,15 @@ def _update_single_entry(
         )
 
     update_data.pop("faculty_ids", None)
-    for field, value in update_data.items():
-        setattr(entry, field, value)
-    entry.faculties = updated_faculties
-    entry.version += 1
     try:
+        # The double-booking trigger compares the teachers currently linked to
+        # this entry, so detach them before moving it to another slot.
+        entry.faculties = []
+        db.flush()
+        for field, value in update_data.items():
+            setattr(entry, field, value)
+        entry.faculties = updated_faculties
+        entry.version += 1
         db.flush()
     except IntegrityError:
         db.rollback()
@@ -687,10 +682,10 @@ def _update_single_entry(
 
 @router.put("/entries/bulk", response_model=List[EntryCreateResponse])
 def update_entries_bulk(
-    payloads: List[EntryBulkUpdateItem],
+    payloads: List[EntryBulkUpdateItem] = Body(..., min_length=1, max_length=12),
     force: bool = Query(default=False, description="Set true to save despite a warning"),
-    db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    db: Session = Depends(get_write_db),
+    _: User = Depends(require_admin),
 ):
     """
     Updates multiple entries in a single atomic transaction.
@@ -714,16 +709,7 @@ def update_entries_bulk(
             if resp.status == "warning" and not force:
                 db.rollback()
                 warning_msg = f"Session update warning at {slot_name}: {resp.message}" if len(payloads) > 1 else resp.message
-                from fastapi.responses import JSONResponse
-                return JSONResponse(
-                    status_code=200,
-                    content={
-                        "status": "warning",
-                        "message": warning_msg,
-                        "conflicting_entry": resp.conflicting_entry.model_dump() if resp.conflicting_entry else None,
-                        "entry": None,
-                    },
-                )
+                return _warning_response(warning_msg, resp.conflicting_entry)
             responses.append(resp)
 
         db.commit()
@@ -735,9 +721,9 @@ def update_entries_bulk(
             final_responses.append(resp)
 
         return final_responses
-    except Exception as e:
+    except Exception:
         db.rollback()
-        raise e
+        raise
 
 
 @router.put("/entries/{entry_id}", response_model=EntryCreateResponse)
@@ -745,30 +731,21 @@ def update_entry(
     entry_id: int,
     payload: EntryUpdate,
     force: bool = Query(default=False),
-    db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    db: Session = Depends(get_write_db),
+    _: User = Depends(require_admin),
 ):
     try:
         resp = _update_single_entry(db, entry_id, payload, force)
         if resp.status == "warning" and not force:
             db.rollback()
-            from fastapi.responses import JSONResponse
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "status": "warning",
-                    "message": resp.message,
-                    "conflicting_entry": resp.conflicting_entry.model_dump() if resp.conflicting_entry else None,
-                    "entry": None,
-                },
-            )
+            return _warning_response(resp.message, resp.conflicting_entry)
         db.commit()
         full = _load_entry(db, entry_id)
         resp.entry = EntryOut.model_validate(full)
         return resp
-    except Exception as e:
+    except Exception:
         db.rollback()
-        raise e
+        raise
 
 
 def _get_contiguous_session_entries(db: Session, entry: TimetableEntry) -> List[TimetableEntry]:
@@ -788,7 +765,14 @@ def _get_contiguous_session_entries(db: Session, entry: TimetableEntry) -> List[
     else:
         query = query.filter(TimetableEntry.group_id == entry.group_id)
 
-    sibling_entries = query.all()
+    # Neighbouring classes of the same subject are only one session when they
+    # also share the room and the teachers.
+    faculty_ids = {f.id for f in entry.faculties}
+    sibling_entries = [
+        e
+        for e in query.filter(TimetableEntry.room_id == entry.room_id)
+        if {f.id for f in e.faculties} == faculty_ids
+    ]
     entry_by_slot_id = {e.time_slot_id: e for e in sibling_entries}
 
     chain = [entry]
@@ -831,8 +815,8 @@ def delete_entry(
         default=True,
         description="Delete all contiguous slots of this session (default true for multi-slot classes)",
     ),
-    db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    db: Session = Depends(get_write_db),
+    _: User = Depends(require_admin),
 ):
     entry = db.query(TimetableEntry).filter(TimetableEntry.id == entry_id).first()
     if not entry:
@@ -854,18 +838,26 @@ def delete_entry(
 def get_active_days(
     db: Session = Depends(get_db), _: User = Depends(get_current_user)
 ):
-    row = db.query(Setting).filter(Setting.key == ACTIVE_DAYS_KEY).first()
-    if not row:
-        return ActiveDaysOut(active_days=DEFAULT_ACTIVE_DAYS)
-    return ActiveDaysOut(active_days=json.loads(row.value))
+    return ActiveDaysOut(active_days=_active_days(db))
 
 
 @router.put("/active-days", response_model=ActiveDaysOut)
 def set_active_days(
     payload: ActiveDaysUpdate,
-    db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    db: Session = Depends(get_write_db),
+    _: User = Depends(require_admin),
 ):
+    for day in set(_active_days(db)) - set(payload.active_days):
+        count = db.query(TimetableEntry).filter(TimetableEntry.day == day).count()
+        if count:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{day.value} still has {count} scheduled class period(s), which would be "
+                    "hidden. Move or delete them first."
+                ),
+            )
+
     row = db.query(Setting).filter(Setting.key == ACTIVE_DAYS_KEY).first()
     serialised = json.dumps([d.value for d in payload.active_days])
     if row:
