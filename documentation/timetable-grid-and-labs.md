@@ -82,4 +82,4 @@ When adding or editing a **Lab** entry, the Faculty section displays three struc
 - Verified that assigning a faculty member to two entries at the same time slot in any batch (including parallel groups) triggers a hard conflict.
 - Verified that back-to-back classes for the same faculty across different subjects in the same batch trigger a soft warning with override support.
 - Verified atomic all-or-nothing rollback on both bulk creation and bulk session editing.
-- Backend tests run in CI (`.github/workflows/ci.yml`) on every push.
+- Backend tests run in CI (`.github/workflows/ci.yml`) on pull requests and on pushes to `main`.
