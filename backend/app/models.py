@@ -10,7 +10,6 @@ from sqlalchemy import (
     DDL,
     Enum,
     ForeignKey,
-    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -116,7 +115,6 @@ class BatchGroup(Base):
     __tablename__ = "batch_groups"
     __table_args__ = (
         UniqueConstraint("batch_id", "name", name="uq_batch_group_name"),
-        UniqueConstraint("batch_id", "id", name="uq_batch_group_batch_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
@@ -125,9 +123,9 @@ class BatchGroup(Base):
     )
     name: Mapped[str] = mapped_column(String(100), nullable=False)
 
-    batch: Mapped["Batch"] = relationship("Batch", back_populates="groups", overlaps="entries")
+    batch: Mapped["Batch"] = relationship("Batch", back_populates="groups")
     entries: Mapped[list["TimetableEntry"]] = relationship(
-        "TimetableEntry", back_populates="group", cascade="all, delete-orphan", overlaps="batch,entries"
+        "TimetableEntry", back_populates="group", cascade="all, delete-orphan"
     )
 
 
@@ -228,18 +226,17 @@ class TimetableEntry(Base):
             sqlite_where=text("group_id IS NULL"),
             postgresql_where=text("group_id IS NULL")
         ),
-        ForeignKeyConstraint(
-            ["batch_id", "group_id"],
-            ["batch_groups.batch_id", "batch_groups.id"],
-            name="fk_timetable_entries_batch_group"
-        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     batch_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("batches.id"), nullable=False
     )
-    group_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    group_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("batch_groups.id", name="fk_timetable_entries_group_id"),
+        nullable=True,
+    )
     subject_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("subjects.id"), nullable=False
     )
@@ -260,8 +257,8 @@ class TimetableEntry(Base):
         DateTime, server_default=func.now(), onupdate=func.now(), nullable=False
     )
 
-    batch: Mapped["Batch"] = relationship("Batch", back_populates="entries", overlaps="group,entries")
-    group: Mapped["BatchGroup | None"] = relationship("BatchGroup", back_populates="entries", overlaps="batch,entries")
+    batch: Mapped["Batch"] = relationship("Batch", back_populates="entries")
+    group: Mapped["BatchGroup | None"] = relationship("BatchGroup", back_populates="entries")
     subject: Mapped["Subject"] = relationship("Subject", back_populates="entries")
     faculties: Mapped[list["Faculty"]] = relationship("Faculty", secondary="timetable_entry_faculty", back_populates="entries")
     time_slot: Mapped["TimeSlot"] = relationship("TimeSlot", back_populates="entries")

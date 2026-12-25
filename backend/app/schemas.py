@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, time
-from typing import Annotated, Literal, Optional
+from typing import Annotated, ClassVar, Literal, Optional
 
 from pydantic import (
     BaseModel,
@@ -27,6 +27,19 @@ class _StrictInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
+class _PatchInput(_StrictInput):
+    """Partial update: a field may be left out, but not set to null unless listed."""
+
+    nullable_fields: ClassVar[frozenset[str]] = frozenset()
+
+    @model_validator(mode="after")
+    def reject_nulls(self):
+        for field in self.model_fields_set - self.nullable_fields:
+            if getattr(self, field) is None:
+                raise ValueError(f"{field} must not be empty")
+        return self
+
+
 NonBlank100 = Annotated[str, StringConstraints(min_length=1, max_length=100)]
 NonBlank200 = Annotated[str, StringConstraints(min_length=1, max_length=200)]
 ShortCode = Annotated[str, StringConstraints(min_length=1, max_length=20)]
@@ -38,6 +51,19 @@ HexColor = Annotated[str, StringConstraints(pattern=r"^#[0-9A-Fa-f]{6}$")]
 class LoginRequest(_StrictInput):
     username: NonBlank100
     password: Annotated[str, StringConstraints(min_length=1, strip_whitespace=False)]
+
+
+class PasswordChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    current_password: Annotated[str, StringConstraints(min_length=1)]
+    new_password: Annotated[str, StringConstraints(min_length=8, max_length=72)]
+
+    @field_validator("new_password")
+    @classmethod
+    def fits_bcrypt(cls, v: str) -> str:
+        if len(v.encode()) > 72:
+            raise ValueError("password must be at most 72 bytes")
+        return v
 
 
 class Token(BaseModel):
@@ -61,7 +87,7 @@ class BatchCreate(_StrictInput):
     is_active: bool = True
 
 
-class BatchUpdate(_StrictInput):
+class BatchUpdate(_PatchInput):
     name: Optional[NonBlank100] = None
     color: Optional[HexColor] = None
     is_active: Optional[bool] = None
@@ -86,7 +112,7 @@ class BatchGroupCreate(_StrictInput):
         return stripped
 
 
-class BatchGroupUpdate(_StrictInput):
+class BatchGroupUpdate(_PatchInput):
     name: Optional[NonBlank100] = None
 
     @field_validator("name")
@@ -117,7 +143,7 @@ class SubjectCreate(_StrictInput):
     type: SubjectType = SubjectType.theory
 
 
-class SubjectUpdate(_StrictInput):
+class SubjectUpdate(_PatchInput):
     batch_id: Optional[PositiveInt] = None
     name: Optional[NonBlank200] = None
     short_code: Optional[ShortCode] = None
@@ -144,7 +170,9 @@ class FacultyCreate(_StrictInput):
     role: FacultyRole = FacultyRole.professor
 
 
-class FacultyUpdate(_StrictInput):
+class FacultyUpdate(_PatchInput):
+    nullable_fields = frozenset({"email"})
+
     name: Optional[NonBlank200] = None
     email: Optional[Annotated[str, StringConstraints(min_length=3, max_length=255)]] = None
     role: Optional[FacultyRole] = None
@@ -173,7 +201,7 @@ class TimeSlotCreate(_StrictInput):
         return self
 
 
-class TimeSlotUpdate(_StrictInput):
+class TimeSlotUpdate(_PatchInput):
     label: Optional[NonBlank100] = None
     start_time: Optional[time] = None
     end_time: Optional[time] = None
@@ -202,7 +230,7 @@ class RoomCreate(_StrictInput):
     name: NonBlank100
 
 
-class RoomUpdate(_StrictInput):
+class RoomUpdate(_PatchInput):
     name: Optional[NonBlank100] = None
 
 
@@ -232,7 +260,9 @@ class EntryCreate(_StrictInput):
         return v
 
 
-class EntryUpdate(_StrictInput):
+class EntryUpdate(_PatchInput):
+    nullable_fields = frozenset({"group_id"})
+
     batch_id: Optional[PositiveInt] = None
     group_id: Optional[PositiveInt] = None
     subject_id: Optional[PositiveInt] = None
@@ -305,7 +335,7 @@ class EntryCreateResponse(BaseModel):
 # ── Settings ───────────────────────────────────────────────────────────────────
 
 class ActiveDaysUpdate(_StrictInput):
-    active_days: list[DayOfWeek]
+    active_days: list[DayOfWeek] = Field(..., min_length=1)
 
     @field_validator("active_days")
     @classmethod

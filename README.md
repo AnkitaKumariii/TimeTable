@@ -1,6 +1,6 @@
 # NitaTime 🕒
 
-A modern, robust, and dynamic college timetable management system designed specifically for NIT Agartala and scalable to any institution. NitaTime simplifies the complex task of academic scheduling with an intuitive drag-and-drop interface, intelligent conflict detection, and a unified, highly-performant architecture.
+A modern, robust, and dynamic college timetable management system designed specifically for NIT Agartala and scalable to any institution. NitaTime simplifies the complex task of academic scheduling with a click-to-edit weekly grid, intelligent conflict detection, and a unified, highly-performant architecture.
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![React](https://img.shields.io/badge/frontend-React-61dafb.svg)
@@ -13,7 +13,7 @@ A modern, robust, and dynamic college timetable management system designed speci
 
 ### 🎛️ Interactive Scheduling Grid
 - **Visual Timetable**: View and manage the entire college schedule on a dynamic weekly grid.
-- **Context-Aware Mapping**: Seamlessly filter views by specific batches, faculties, or days.
+- **Context-Aware Mapping**: Seamlessly filter the view by batch.
 - **Smart Validation**: Forms intelligently adapt based on the selected subject type (theory vs. lab) and automatically constrain available choices.
 
 ### 📚 Advanced Batch & Group Management
@@ -80,15 +80,14 @@ pip install -r requirements.txt
 cp .env.example .env
 # Edit .env — set ADMIN_USERNAME and ADMIN_PASSWORD at minimum
 
-# Run database migrations
-alembic upgrade head
-
-# Seed default data (time slots + admin user)
+# Create the database, admin user and default time slots
 python seed.py
 
 # Start server
 uvicorn app.main:app --reload --port 8000
 ```
+The database is created and upgraded automatically whenever the server starts.
+
 Interactive API docs are available at: `http://localhost:8000/docs`
 
 ### 2. Frontend
@@ -98,10 +97,6 @@ cd frontend
 
 # Install dependencies
 npm install
-
-# Copy env
-cp .env.example .env.local
-# Default: VITE_API_URL=http://localhost:8000
 
 # Start dev server
 npm run dev
@@ -157,6 +152,8 @@ NitaTime is packaged as a unified Docker container. You only need to deploy a si
    - `ADMIN_USERNAME` (Your desired admin login)
    - `ADMIN_PASSWORD` (Your desired admin password)
    - `JWT_SECRET_KEY` (Generate a secure random string)
+
+   Database upgrades run on start, so **back up the database before deploying a new version**.
 
 4. The container exposes port `8000` by default.
 

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.deps import get_current_user, get_db
+from app.deps import get_current_user, get_db, get_write_db, require_admin
 from app.models import Batch, Subject, SubjectType, TimetableEntry, User
 from app.schemas import SubjectCreate, SubjectOut, SubjectUpdate
 
@@ -28,8 +28,8 @@ def list_subjects(
 @router.post("", response_model=SubjectOut, status_code=status.HTTP_201_CREATED)
 def create_subject(
     payload: SubjectCreate,
-    db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    db: Session = Depends(get_write_db),
+    _: User = Depends(require_admin),
 ):
     if not db.query(Batch).filter(Batch.id == payload.batch_id).first():
         raise HTTPException(status_code=404, detail="Batch not found")
@@ -70,8 +70,8 @@ def get_subject(
 def update_subject(
     subject_id: int,
     payload: SubjectUpdate,
-    db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    db: Session = Depends(get_write_db),
+    _: User = Depends(require_admin),
 ):
     subject = db.query(Subject).filter(Subject.id == subject_id).first()
     if not subject:
@@ -159,8 +159,8 @@ def update_subject(
 @router.delete("/{subject_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_subject(
     subject_id: int,
-    db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    db: Session = Depends(get_write_db),
+    _: User = Depends(require_admin),
 ):
     subject = db.query(Subject).filter(Subject.id == subject_id).first()
     if not subject:

@@ -2,9 +2,9 @@ import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Edit2, Plus, Trash2, MapPin } from 'lucide-react';
 import toast from 'react-hot-toast';
-import axios from 'axios';
 import { getRooms, createRoom, updateRoom, deleteRoom } from '../../api';
 import type { Room, RoomCreate } from '../../types';
+import { errorMessage } from '../../lib/errors';
 import { ConfirmModal } from '../../components/ConfirmModal';
 
 function RoomForm({ initial, onSave, onCancel }: {
@@ -26,7 +26,7 @@ function RoomForm({ initial, onSave, onCancel }: {
     <form onSubmit={handleSubmit} className="card p-4 space-y-3 border-brand-500/30 animate-slide-up">
       <div>
         <label className="label">Room Name</label>
-        <input autoFocus className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Room 101, Lab A" />
+        <input autoFocus className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Room 101, Lab A" maxLength={100} />
       </div>
       <div className="flex gap-2 pt-2">
         <button type="submit" disabled={!name.trim() || loading} className="btn btn-sm btn-primary">
@@ -52,7 +52,7 @@ export function RoomsPage() {
       toast.success('Room added');
       setShowForm(false);
     } catch (err: unknown) {
-      toast.error(axios.isAxiosError(err) ? String(err.response?.data?.detail) : 'Failed');
+      toast.error(errorMessage(err, 'Something went wrong'));
     }
   }
 
@@ -60,10 +60,11 @@ export function RoomsPage() {
     try {
       await updateRoom(room.id, data);
       qc.invalidateQueries({ queryKey: ['rooms'] });
+      qc.invalidateQueries({ queryKey: ['timetable-entries'] });
       toast.success('Updated');
       setEditing(null);
     } catch (err: unknown) {
-      toast.error(axios.isAxiosError(err) ? String(err.response?.data?.detail) : 'Failed');
+      toast.error(errorMessage(err, 'Something went wrong'));
     }
   }
 
@@ -73,7 +74,7 @@ export function RoomsPage() {
       qc.invalidateQueries({ queryKey: ['rooms'] });
       toast.success('Deleted');
     } catch (err: unknown) {
-      toast.error(axios.isAxiosError(err) ? String(err.response?.data?.detail) : 'Failed');
+      toast.error(errorMessage(err, 'Something went wrong'));
     } finally {
       setDeleting(null);
     }

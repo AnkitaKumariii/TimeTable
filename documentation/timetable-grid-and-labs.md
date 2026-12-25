@@ -9,6 +9,7 @@ I have completed the major layout overhaul and implemented robust automation for
 - **Visual Improvements:** Added "Theory" (blue) and "Lab" (violet) badges to the entry cards. Lab cards display a group pill, while theory cards span all group rows implicitly without needing the pill.
 
 ## 2. Automated Lab Scheduling
+- **Session Length:** The admin chooses how many consecutive periods to book, so a lab's weekly hours can be split over several days.
 - **Consecutive Auto-Fill:** When scheduling a lab subject (e.g., a 3-hour lab), the system automatically attempts to book the required consecutive non-break slots after the initial slot.
 - **Contiguous Slot Enforcement:** The auto-fill logic strictly adheres to contiguous time slots. It will safely halt before any break periods or misaligned sort orders, ensuring a lab isn't split across a break unless manually forced.
 - **Group-Aware Weekly Limits:** The frontend now calculates effective capacity for lab subjects as `hours_per_week × number_of_groups`. The subject selection chips display this effective limit (e.g., `2/4 hrs (2×2)`), allowing subsequent groups to be scheduled even after the first group completes its weekly quota.
@@ -16,17 +17,17 @@ I have completed the major layout overhaul and implemented robust automation for
 
 ## 3. "All-or-Nothing" Transactional Safety
 - **Bulk Creation Endpoint:** `POST /api/timetable/entries/bulk` accepts a list of entry payloads for consecutive lab auto-fills.
-- **Bulk Update Endpoint:** `PUT /api/timetable/entries/bulk` accepts a list of updated entries for atomic multi-period session edits, preventing version desynchronization or partial state.
+- **Bulk Update Endpoint:** `PUT /api/timetable/entries/bulk` accepts a list of updated entries for atomic multi-period session edits, preventing version desynchronization or partial state. When a class runs for several periods, the admin chooses between changing all of them and changing only one.
 - **Atomic Rollback on Error or Warning:** Both bulk endpoints validate all consecutive slots inside a single database transaction. If *any* slot encounters a hard conflict (room occupied, faculty double-booked, group conflict, or limit exceeded) or an unforced soft warning, the entire transaction is rolled back (`db.rollback()`), guaranteeing that no partial, orphaned, or misaligned slots remain.
 - **Context-Aware Error Messages:** Conflict messages explicitly report the period label and time window where the issue was detected (e.g. `conflict in Period 3 (11:00 AM–12:00 PM)`).
 
 ## 4. Enhanced Consecutive Booking Soft Warnings
 - **Cross-Subject Adjacency Detection:** Soft warnings for back-to-back faculty bookings now detect adjacent periods across **different subjects within the same batch** (e.g. Prof teaching Theory in Period 1 and Lab in Period 2) as well as across different batches.
-- **False Alarm Suppression:** The same multi-period lab session (same batch, same subject, same group) is recognized as contiguous periods of a single session and does not trigger false warnings during auto-fill.
+- **False Alarm Suppression:** The same multi-period session (same batch, subject, group, teachers and room) is recognized as contiguous periods of a single session and does not trigger false warnings during auto-fill.
 - **Admin Override:** Back-to-back warnings can be bypassed when intentional by confirming via `force=true`.
 
 ## 5. Lab Group Locking & Distinctive Visual Styling
-- **Slot Group Locking:** Once a lab group is assigned to a slot, other group options in the entry modal become disabled, locked, and unclickable (`pointer-events-none`) to prevent accidental group swapping.
+- **Group Choice:** While adding a lab, every group can be picked unless it is busy in that period or already has all its hours. When editing a saved entry the group stays fixed.
 - **Distinctive Group Tags (Option A):**
   - **Group 1:** Teal theme (`bg-teal-50 text-teal-800 border-teal-300`) with a teal indicator dot (`bg-teal-500`).
   - **Group 2:** Amber theme (`bg-amber-50 text-amber-900 border-amber-300`) with an amber indicator dot (`bg-amber-500`).
@@ -37,7 +38,7 @@ I have completed the major layout overhaul and implemented robust automation for
 
 ### Database Architecture
 - **Association Table:** `TimetableEntry` now stores faculty via a many-to-many relationship using a `timetable_entry_faculty` join table, replacing the previous single `faculty_id` column.
-- **Cascade Deletes:** Deleting a faculty member automatically clears their association from all timetable entries without orphaning records.
+- **Deletes are refused while in use:** A teacher, room or time slot with scheduled classes cannot be deleted. The API returns `409` with the number of classes.
 
 ### Backend Validation
 - **Cross-Batch Conflict Detection:** Faculty double-booking is detected across **all** batches at the same slot — including parallel groups running simultaneously in different batches.
@@ -80,6 +81,5 @@ When adding or editing a **Lab** entry, the Faculty section displays three struc
 - Verified that the Professor dropdowns only show `professor`-role faculty and the TA dropdowns only show `teaching_assistant`-role faculty.
 - Verified that assigning a faculty member to two entries at the same time slot in any batch (including parallel groups) triggers a hard conflict.
 - Verified that back-to-back classes for the same faculty across different subjects in the same batch trigger a soft warning with override support.
-- Verified that lab group slots lock other groups once assigned.
 - Verified atomic all-or-nothing rollback on both bulk creation and bulk session editing.
-- All 34 backend pytest tests pass.
+- Backend tests run in CI (`.github/workflows/ci.yml`) on pull requests and on pushes to `main`.

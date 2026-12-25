@@ -31,6 +31,16 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    # Never throw away real data: this reset is only for empty tables.
+    bind = op.get_bind()
+    tables = sa.inspect(bind).get_table_names()
+    for table in ("timetable_entries", "subjects"):
+        if table in tables and bind.execute(sa.text(f"SELECT 1 FROM {table} LIMIT 1")).first():
+            raise RuntimeError(
+                f"'{table}' contains data that this migration would delete. "
+                "Back up the database and move the rows out of the table first."
+            )
+
     # Drop existing tables
     op.execute('DROP TABLE IF EXISTS timetable_entries')
     op.execute('DROP TABLE IF EXISTS subjects')

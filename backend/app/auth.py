@@ -1,10 +1,11 @@
 """JWT creation / verification and password hashing."""
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from jose import JWTError, jwt
+from jose import jwt
 from passlib.context import CryptContext
 
 from app.config import get_settings
@@ -22,6 +23,11 @@ def get_password_hash(password: str) -> str:
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     return _pwd_context.verify(plain_password, hashed_password)
+
+
+def password_fingerprint(hashed_password: str) -> str:
+    """Short value stored in tokens so that a password change cancels them."""
+    return hashlib.sha256(hashed_password.encode()).hexdigest()[:16]
 
 
 # ── JWT helpers ───────────────────────────────────────────────────────────────

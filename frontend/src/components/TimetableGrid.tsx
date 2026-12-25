@@ -1,8 +1,9 @@
-import { forwardRef, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { BookOpen, CoffeeIcon, FlaskConical, Plus, X } from 'lucide-react';
 import { useQueries } from '@tanstack/react-query';
 import type { Batch, BatchGroup, DayOfWeek, TimeSlot, TimetableEntry } from '../types';
 import { fmtSlotRange, hexAlpha } from '../lib/utils';
+import { findSession, sortSlots } from '../lib/sessions';
 import { getGroupColorTheme } from '../lib/groupStyles';
 import { EntryModal } from './EntryModal';
 import { getBatchGroups } from '../api';
@@ -44,8 +45,7 @@ interface TimetableGridProps {
   filterBatchId: number | null;
 }
 
-export const TimetableGrid = forwardRef<HTMLDivElement, TimetableGridProps>(
-  function TimetableGrid({ entries, slots, activeDays, batches, filterBatchId }, ref) {
+export function TimetableGrid({ entries, slots, activeDays, batches, filterBatchId }: TimetableGridProps) {
     const [modal, setModal] = useState<{
       entry?: TimetableEntry | null;
       cell?: CellTarget;
@@ -54,7 +54,7 @@ export const TimetableGrid = forwardRef<HTMLDivElement, TimetableGridProps>(
     const [typePicker, setTypePicker] = useState<TypePickerState | null>(null);
 
     const sortedSlots = useMemo(
-      () => [...slots].sort((a, b) => a.sort_order - b.sort_order),
+      () => sortSlots(slots),
       [slots],
     );
 
@@ -111,40 +111,11 @@ export const TimetableGrid = forwardRef<HTMLDivElement, TimetableGridProps>(
       return { theory, labs };
     }
 
-    /** Calculates span info for consecutive multi-slot classes across columns. */
-    function getSpanInfo(day: DayOfWeek, slotIdx: number, entry: TimetableEntry) {
-      let startIdx = slotIdx;
-      while (startIdx > 0) {
-        const prevSlot = sortedSlots[startIdx - 1];
-        const currSlot = sortedSlots[startIdx];
-        if (!prevSlot || prevSlot.is_break || prevSlot.sort_order !== currSlot.sort_order - 1) break;
-        const hasPrev = getSlotEntries(day, prevSlot.id).some(
-          (e) =>
-            e.batch_id === entry.batch_id &&
-            e.subject_id === entry.subject_id &&
-            e.group_id === entry.group_id,
-        );
-        if (!hasPrev) break;
-        startIdx--;
-      }
-
-      let endIdx = slotIdx;
-      while (endIdx < sortedSlots.length - 1) {
-        const nextSlot = sortedSlots[endIdx + 1];
-        const currSlot = sortedSlots[endIdx];
-        if (!nextSlot || nextSlot.is_break || nextSlot.sort_order !== currSlot.sort_order + 1) break;
-        const hasNext = getSlotEntries(day, nextSlot.id).some(
-          (e) =>
-            e.batch_id === entry.batch_id &&
-            e.subject_id === entry.subject_id &&
-            e.group_id === entry.group_id,
-        );
-        if (!hasNext) break;
-        endIdx++;
-      }
-
-      const totalSlots = endIdx - startIdx + 1;
-      const currentSlotIndex = slotIdx - startIdx + 1;
+    /** Position of an entry within a class that runs over several periods. */
+    function getSpanInfo(entry: TimetableEntry) {
+      const session = findSession(entry, entries, sortedSlots);
+      const totalSlots = session.length;
+      const currentSlotIndex = session.indexOf(entry) + 1;
 
       let spanState: 'single' | 'start' | 'middle' | 'end' = 'single';
       if (totalSlots > 1) {
@@ -170,9 +141,10 @@ export const TimetableGrid = forwardRef<HTMLDivElement, TimetableGridProps>(
 
     function handleLabAddClick(day: DayOfWeek, slot: TimeSlot, batch: Batch, availableGroups: BatchGroup[]) {
       if (availableGroups.length === 0) return;
-      const nextGroup = availableGroups[0];
+      // Preselect only when there is no choice to make
+      const groupId = availableGroups.length === 1 ? availableGroups[0].id : undefined;
       setModal({
-        cell: { day, slotId: slot.id, batchId: batch.id, groupId: nextGroup.id, initialType: 'lab' },
+        cell: { day, slotId: slot.id, batchId: batch.id, groupId, initialType: 'lab' },
       });
     }
 
@@ -190,7 +162,7 @@ export const TimetableGrid = forwardRef<HTMLDivElement, TimetableGridProps>(
           </span>
         </div>
 
-        <div ref={ref} className="overflow-x-auto rounded-xl border border-slate-200 card">
+        <div className="overflow-x-auto rounded-xl border border-slate-200 card">
           <table className="border-collapse" style={{ minWidth: totalWidth }}>
             <thead>
               <tr className="border-b-2 border-slate-200">
@@ -274,7 +246,7 @@ export const TimetableGrid = forwardRef<HTMLDivElement, TimetableGridProps>(
                         </div>
                       </td>
 
-                      {sortedSlots.map((slot, slotIdx) => {
+                      {sortedSlots.map((slot) => {
                         if (slot.is_break) {
                           return (
                             <td
@@ -296,7 +268,7 @@ export const TimetableGrid = forwardRef<HTMLDivElement, TimetableGridProps>(
                           >
                             {theory ? (
                               (() => {
-                                const span = getSpanInfo(day, slotIdx, theory);
+                                const span = getSpanInfo(theory);
                                 return (
                                   <EntryCard
                                     entry={theory}
@@ -310,7 +282,7 @@ export const TimetableGrid = forwardRef<HTMLDivElement, TimetableGridProps>(
                             ) : labs.length > 0 ? (
                               <div className="flex flex-col gap-1.5">
                                 {labs.map((lab) => {
-                                  const span = getSpanInfo(day, slotIdx, lab);
+                                  const span = getSpanInfo(lab);
                                   return (
                                     <EntryCard
                                       key={lab.id}
@@ -327,13 +299,13 @@ export const TimetableGrid = forwardRef<HTMLDivElement, TimetableGridProps>(
                                 <button
                                   disabled={allGroupsFilled}
                                   onClick={() => !allGroupsFilled && handleLabAddClick(day, slot, row.batch, availableGroups)}
-                                  title={allGroupsFilled ? 'All groups are already scheduled' : `Add lab for ${availableGroups[0]?.name ?? 'next group'}`}
+                                  title={allGroupsFilled ? 'All groups are already scheduled' : 'Add a lab for another group'}
                                   className={`w-full flex items-center justify-center gap-1 rounded-lg border border-dashed text-xs transition-all duration-150 ${allGroupsFilled ? 'border-slate-100 text-slate-200 cursor-not-allowed' : 'border-violet-300 text-violet-400 hover:border-violet-500 hover:text-violet-600 hover:bg-violet-50/50 cursor-pointer group'}`}
                                   style={{ minHeight: '28px' }}
                                 >
                                   <Plus size={11} className={!allGroupsFilled ? 'group-hover:scale-110 transition-transform' : ''} />
                                   <span className="text-[10px]">
-                                    {allGroupsFilled ? 'All groups filled' : `${availableGroups[0]?.name ?? 'Group'} lab`}
+                                    {allGroupsFilled ? 'All groups filled' : availableGroups.length === 1 ? `${availableGroups[0].name} lab` : 'Another group'}
                                   </span>
                                 </button>
                               </div>
@@ -391,8 +363,7 @@ export const TimetableGrid = forwardRef<HTMLDivElement, TimetableGridProps>(
         )}
       </>
     );
-  },
-);
+}
 
 
 
@@ -516,7 +487,12 @@ function EntryCard({
 
   return (
     <div
+      role="button"
+      tabIndex={0}
       onClick={onClick}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onClick(); }
+      }}
       className={`entry-card flex flex-col gap-1 p-2.5 cursor-pointer ${
         isSpanned ? 'hover:scale-100 hover:shadow-md hover:brightness-[0.98]' : ''
       }`}
@@ -554,7 +530,7 @@ function EntryCard({
         const theme = getGroupColorTheme(entry.group.name);
         return (
           <span
-            className={`inline-flex items-center gap-1.5 self-start text-[10px] px-2 py-0.5 mt-0.5 rounded-full font-bold border tracking-wide shadow-xs ${theme.badge}`}
+            className={`inline-flex items-center gap-1.5 self-start text-[10px] px-2 py-0.5 mt-0.5 rounded-full font-bold border tracking-wide shadow-sm ${theme.badge}`}
           >
             <span className={`w-1.5 h-1.5 rounded-full ${theme.dot}`} />
             {entry.group.name}

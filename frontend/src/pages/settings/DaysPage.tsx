@@ -4,6 +4,7 @@ import { Check, Save } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { getActiveDays, setActiveDays } from '../../api';
 import type { DayOfWeek } from '../../types';
+import { errorMessage } from '../../lib/errors';
 import { ALL_DAYS } from '../../lib/utils';
 
 export function DaysPage() {
@@ -30,8 +31,8 @@ export function DaysPage() {
       await setActiveDays(ordered);
       qc.invalidateQueries({ queryKey: ['active-days'] });
       toast.success('Active days updated');
-    } catch {
-      toast.error('Failed to save');
+    } catch (err: unknown) {
+      toast.error(errorMessage(err, 'Failed to save'));
     } finally {
       setSaving(false);
     }

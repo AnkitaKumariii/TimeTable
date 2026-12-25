@@ -22,6 +22,11 @@ def upgrade() -> None:
     # We use execute with PRAGMA foreign_keys=off to allow table rebuilds safely in SQLite if needed
     # But since we only alter timetable_entries, no other table references it, so it should be fine.
     
+    # bd433ef9f351 already adds this column on every current upgrade path.
+    columns = {c["name"] for c in sa.inspect(op.get_bind()).get_columns("timetable_entries")}
+    if "room_id" in columns:
+        return
+
     with op.batch_alter_table('timetable_entries', schema=None) as batch_op:
         batch_op.add_column(sa.Column('room_id', sa.Integer(), nullable=False, server_default='1'))
         # We ignore other constraint changes to avoid foreign key failures during migration.
@@ -29,6 +34,4 @@ def upgrade() -> None:
         batch_op.create_foreign_key('fk_timetable_entries_room_id', 'rooms', ['room_id'], ['id'])
 
 def downgrade() -> None:
-    with op.batch_alter_table('timetable_entries', schema=None) as batch_op:
-        batch_op.drop_constraint('fk_timetable_entries_room_id', type_='foreignkey')
-        batch_op.drop_column('room_id')
+    pass  # bd433ef9f351 removes the column

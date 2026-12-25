@@ -6,7 +6,7 @@ WORKDIR /app/frontend
 
 # Install dependencies first for better caching
 COPY frontend/package*.json ./
-RUN npm install
+RUN npm ci
 
 # Copy source and build
 COPY frontend/ ./

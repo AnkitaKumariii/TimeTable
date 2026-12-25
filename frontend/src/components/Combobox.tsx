@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, Plus, Search } from 'lucide-react';
+import { ChevronDown, Plus, Search, X } from 'lucide-react';
 import { cn } from '../lib/utils';
 
 export interface ComboboxOption {
@@ -14,6 +14,8 @@ interface ComboboxProps {
   value?: number | string | null;
   onChange: (value: number | string) => void;
   placeholder?: string;
+  /** Shows a clear button while something is selected */
+  onClear?: () => void;
   onAddNew?: (query: string) => void;
   addNewLabel?: string;
   disabled?: boolean;
@@ -24,6 +26,7 @@ export function Combobox({
   options,
   value,
   onChange,
+  onClear,
   placeholder = 'Select…',
   onAddNew,
   addNewLabel = 'Add new',
@@ -83,6 +86,7 @@ export function Combobox({
         disabled={disabled}
         className={cn(
           'input w-full flex items-center justify-between text-left pr-2 h-9',
+          onClear && selected && 'pr-9',
           disabled && 'opacity-50 cursor-not-allowed',
           open && 'border-brand-500 ring-1 ring-brand-500/40',
         )}
@@ -104,11 +108,23 @@ export function Combobox({
         <ChevronDown
           size={14}
           className={cn(
+            onClear && selected && 'hidden',
             'text-slate-500 flex-shrink-0 transition-transform duration-150',
             open && 'rotate-180',
           )}
         />
       </button>
+
+      {onClear && selected && (
+        <button
+          type="button"
+          aria-label={`Remove ${selected.label}`}
+          onClick={onClear}
+          className="absolute right-2 top-2 p-1 rounded text-slate-400 hover:text-red-600"
+        >
+          <X size={13} />
+        </button>
+      )}
 
       {/* Dropdown */}
       {open && (
@@ -125,7 +141,7 @@ export function Combobox({
                 placeholder="Search…"
                 className="input text-xs pl-7 h-7 py-0"
                 onKeyDown={(e) => {
-                  if (e.key === 'Escape') { setOpen(false); setQuery(''); }
+                  if (e.key === 'Escape') { e.preventDefault(); setOpen(false); setQuery(''); }
                   if (e.key === 'Enter' && filtered.length === 1) handleSelect(filtered[0]);
                 }}
               />

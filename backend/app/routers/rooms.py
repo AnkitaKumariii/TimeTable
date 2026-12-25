@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.deps import get_current_user, get_db
+from app.deps import get_current_user, get_db, get_write_db, require_admin
 from app.models import Room, User
 from app.schemas import RoomCreate, RoomOut, RoomUpdate
 
@@ -22,8 +22,8 @@ def list_rooms(db: Session = Depends(get_db), _: User = Depends(get_current_user
 @router.post("", response_model=RoomOut, status_code=status.HTTP_201_CREATED)
 def create_room(
     payload: RoomCreate,
-    db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    db: Session = Depends(get_write_db),
+    _: User = Depends(require_admin),
 ):
     room = Room(**payload.model_dump())
     db.add(room)
@@ -32,16 +32,16 @@ def create_room(
         db.refresh(room)
     except IntegrityError:
         db.rollback()
-        raise HTTPException(status_code=400, detail="Room name already exists")
+        raise HTTPException(status_code=409, detail="Room name already exists")
     return room
 
 
-@router.put("/{room_id}", response_model=RoomOut)
+@router.patch("/{room_id}", response_model=RoomOut)
 def update_room(
     room_id: int,
     payload: RoomUpdate,
-    db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    db: Session = Depends(get_write_db),
+    _: User = Depends(require_admin),
 ):
     room = db.query(Room).filter(Room.id == room_id).first()
     if not room:
@@ -56,14 +56,14 @@ def update_room(
         db.refresh(room)
     except IntegrityError:
         db.rollback()
-        raise HTTPException(status_code=400, detail="Room name already exists")
+        raise HTTPException(status_code=409, detail="Room name already exists")
 
     return room
 
 
 @router.delete("/{room_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_room(
-    room_id: int, db: Session = Depends(get_db), _: User = Depends(get_current_user)
+    room_id: int, db: Session = Depends(get_write_db), _: User = Depends(require_admin)
 ):
     room = db.query(Room).filter(Room.id == room_id).first()
     if not room:
@@ -71,8 +71,11 @@ def delete_room(
     
     if room.entries:
         raise HTTPException(
-            status_code=400,
-            detail="Cannot delete room that has timetable entries assigned to it.",
+            status_code=409,
+            detail=(
+                f"{room.name} is still used by {len(room.entries)} scheduled class period(s). "
+                "Move or delete those classes first."
+            ),
         )
 
     db.delete(room)
